@@ -270,10 +270,13 @@ function main() {
     !/\.save\(|insertMany|findOneAndUpdate|create\(/.test(resolverSrc),
   );
 
-  const routeSrc = readFileSync(
-    join(process.cwd(), 'src', 'routes', 'api', 'scheduleRoutes.ts'),
-    'utf8',
-  );
+  // The extraction pipeline moved, unchanged, from the route into
+  // services/schedule/scheduleExtractionService.ts (2026-11-03) so the
+  // synchronous route and the background job run the same code: both files
+  // together are "the route" these checks read.
+  const routeSrc =
+    readFileSync(join(process.cwd(), 'src', 'routes', 'api', 'scheduleRoutes.ts'), 'utf8') +
+    readFileSync(join(process.cwd(), 'src', 'services', 'schedule', 'scheduleExtractionService.ts'), 'utf8');
   check(
     'the extractor no longer falls back to the image text',
     !routeSrc.includes('batch: matchedBatch || batchRaw'),

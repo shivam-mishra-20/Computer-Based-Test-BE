@@ -16,6 +16,7 @@ import { findExamQuestions } from '../utils/questionSource';
 import { sanitizeQuestion } from '../utils/exam';
 import { gradeObjective, isSubjectiveType } from './attemptService';
 import { notifyPublishedResults } from './resultNotifications';
+import { assertNoPendingAiReview } from './grading/pendingReview';
 
 const DEFAULT_SCHEME: IMarkingScheme = { correct: 1, incorrect: 0, unattempted: 0 };
 
@@ -23,7 +24,7 @@ const DEFAULT_SCHEME: IMarkingScheme = { correct: 1, incorrect: 0, unattempted: 
 // source of truth for grading + review. Reading it here guarantees the scheme a
 // teacher chose during creation always reflects in the test and the review,
 // instead of a stale per-evaluation copy.
-function examScheme(exam: any): IMarkingScheme {
+export function examScheme(exam: any): IMarkingScheme {
   const ms = exam?.markingScheme;
   return ms && (ms.correct !== undefined || ms.incorrect !== undefined || ms.unattempted !== undefined)
     ? { correct: ms.correct ?? 1, incorrect: ms.incorrect ?? 0, unattempted: ms.unattempted ?? 0 }
@@ -34,7 +35,7 @@ const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 
 // Resolve the marks for one question: a per-question override wins over the
 // test-level marking scheme, field by field.
-function marksForQuestion(qid: string, scheme: IMarkingScheme, questionMarks?: Map<string, IQuestionMarks>) {
+export function marksForQuestion(qid: string, scheme: IMarkingScheme, questionMarks?: Map<string, IQuestionMarks>) {
   const m = questionMarks?.get(qid);
   return {
     correct: m?.correct ?? scheme.correct,
@@ -60,7 +61,7 @@ export function computeBaseMax(
 }
 
 // ── Question loading ─────────────────────────────────────────────────────────
-async function loadExamQuestionMap(exam: IExam): Promise<Map<string, IQuestion>> {
+export async function loadExamQuestionMap(exam: IExam): Promise<Map<string, IQuestion>> {
   const qids = exam.sections.flatMap((s) => s.questionIds);
   // The class bank, then the general bank for any id not found there.
   const questions: IQuestion[] = await findExamQuestions(exam.classLevel, qids);
@@ -224,7 +225,7 @@ function pushVersion(
   });
 }
 
-async function writeAudit(entry: {
+export async function writeAudit(entry: {
   examId: Types.ObjectId;
   action: ReviewAuditAction;
   actorId?: string;
@@ -681,6 +682,8 @@ export async function transitionState(
   }
 
   const publishing = target === 'published' || target === 'republished';
+  // AI-suggested marks a teacher has not confirmed are never published.
+  if (publishing) await assertNoPendingAiReview({ examId });
   // Always recompute before publishing so what students see is current.
   await recomputeExamResults(examId, { actorId });
 
@@ -1017,29 +1020,54 @@ export async function bulkApproveSubjective(examId: string, actorId?: string) {
   const qmap = await loadExamQuestionMap(exam);
   const attempts = await Attempt.find({ examId: new Types.ObjectId(examId), submittedAt: { $ne: null } });
   let updatedCount = 0;
+  // Answers with nothing to approve (grading failed, still queued, or never
+  // graded). They stay PENDING for a teacher's own marks — this used to write
+  // them as 0, so a student lost marks because a model was down.
+  let skippedCount = 0;
   for (const a of attempts) {
     let touched = false;
     for (const ans of a.answers) {
       const qid = ans.questionId.toString();
       const q = qmap.get(qid);
-      if (q && isSubjectiveType((q as any).type) && typeof ans.scoreAwarded !== 'number') {
-        // Commit the AI rubric (0..1) as marks out of this question's correct mark.
+      if (!q || !isSubjectiveType((q as any).type)) continue;
+      if (typeof ans.manualScore === 'number' || typeof ans.scoreAwarded === 'number') continue;
+      const g = ans.aiGrading;
+      if (g && g.status === 'pending_review' && typeof g.suggestedMarks === 'number') {
+        // Approving the AI suggestion is a teacher decision: it becomes the
+        // manual mark (which survives every recompute) and is recorded.
+        ans.manualScore = g.suggestedMarks;
+        ans.manualScoreBy = actorId ? new Types.ObjectId(actorId) : undefined;
+        ans.manualScoreAt = new Date();
+        g.status = 'approved';
+        g.finalMarks = g.suggestedMarks;
+        g.reviewedBy = ans.manualScoreBy;
+        g.reviewedAt = ans.manualScoreAt;
+        g.history = [...(g.history || []), { at: new Date(), action: 'approved', by: ans.manualScoreBy, marks: g.suggestedMarks, note: 'bulk approve' }];
+        if (!ans.aiFeedback) ans.aiFeedback = g.reasoning;
+      } else if (!g && typeof ans.rubricScore === 'number') {
+        // Legacy (pre-2026-10-31) synchronous AI rubric.
         const correctMark = marksForQuestion(qid, scheme, qMarks).correct;
-        ans.scoreAwarded = typeof ans.rubricScore === 'number' ? round2(ans.rubricScore * correctMark) : 0;
-        touched = true;
-        updatedCount += 1;
+        ans.scoreAwarded = round2(ans.rubricScore * correctMark);
+      } else {
+        skippedCount += 1;
+        continue;
       }
+      touched = true;
+      updatedCount += 1;
     }
-    if (touched) await a.save();
+    if (touched) {
+      a.markModified('answers');
+      await a.save();
+    }
   }
   await writeAudit({
     examId: new Types.ObjectId(examId),
     action: 'bulk_approve_subjective',
     actorId,
-    meta: { updatedCount },
+    meta: { updatedCount, skippedCount },
   });
   await recomputeExamResults(examId, { actorId });
-  return { updatedCount };
+  return { updatedCount, skippedCount };
 }
 
 // Re-export for callers that previously reached into attemptService.

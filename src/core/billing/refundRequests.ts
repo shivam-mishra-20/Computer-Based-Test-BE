@@ -29,7 +29,7 @@ import { withoutTenantScope } from '../tenancy/context';
 import { BillingError } from './invoices';
 import { suggestRefund } from './refundPolicy';
 import { createRefund, getMandateRefund, getRefund, refundMandateCharge, CashfreeError, type CashfreeRefund } from './cashfree';
-import { refundStatusOf } from './registrationPayments';
+import { collectedMinorOf, refundStatusOf } from './registrationPayments';
 import { sendEventNotice } from './notices';
 import type { Actor } from '../subscriptions/service';
 
@@ -117,11 +117,14 @@ async function resolveTarget(target: RefundTarget): Promise<Resolved> {
     // Applied at approval: it is now the organization's payment, and refunding
     // it is a refund of a subscription payment.
     if (rp.appliedAt && rp.paymentId) return resolveTarget({ paymentId: String(rp.paymentId) });
-    const refunded = rp.refund && rp.refund.status !== 'failed' ? Number(rp.refund.amountMinor ?? rp.totalMinor) : 0;
+    // What the applicant actually paid — with a Cashfree offer, less than the
+    // order — is all Cashfree can send back.
+    const paidMinor = collectedMinorOf(rp);
+    const refunded = rp.refund && rp.refund.status !== 'failed' ? Number(rp.refund.amountMinor ?? paidMinor) : 0;
     return {
       source: 'registration', registrationPaymentId: rp._id, registrationId: rp.registrationId,
       gateway: { kind: 'order', orderId: rp.orderId, cfPaymentId: rp.payment?.cfPaymentId },
-      paidMinor: rp.totalMinor, alreadyRefundedMinor: refunded, beforeApproval: true, lines: rp.lines,
+      paidMinor, alreadyRefundedMinor: refunded, beforeApproval: true, lines: rp.lines,
       interval: rp.billingInterval, paidAt: rp.paidAt,
     };
   }

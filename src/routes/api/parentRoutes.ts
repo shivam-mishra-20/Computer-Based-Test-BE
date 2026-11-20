@@ -67,6 +67,61 @@ router.get(
   },
 );
 
+/** Weekly summaries are off until verified (parentSummariesEnabled); a parent sees nothing of them. */
+async function summariesAvailable(res: Response): Promise<boolean> {
+  const svc = await import('../../services/parentSummary/parentSummaryService');
+  if (svc.parentSummariesEnabled()) return true;
+  res.status(404).json({ code: 'FEATURE_NOT_AVAILABLE', message: svc.PARENT_SUMMARIES_UNAVAILABLE });
+  return false;
+}
+
+/**
+ * Weekly progress summaries this parent has been SENT (drafts the institute
+ * has not delivered are not shown), for verified wards only.
+ */
+router.get('/summaries', authMiddleware, requireRole('parent'), async (req: Request, res: Response) => {
+  if (!(await summariesAvailable(res))) return;
+  const who = sessionOf(req);
+  if (!who) return res.status(403).json({ message: 'This account is not attached to an institute.' });
+  try {
+    const ParentSummary = (await import('../../models/ParentSummary')).default;
+    const rows = await ParentSummary.find({ orgId: who.orgId, parentId: who.id, status: 'delivered' } as never)
+      .select('studentId weekStart weekEnd headline text nextSteps deliveredAt facts')
+      .sort({ weekStart: -1 })
+      .limit(52)
+      .lean();
+    return res.json({ summaries: rows });
+  } catch {
+    return res.status(500).json({ message: 'Could not load summaries.' });
+  }
+});
+
+/** A parent can stop (or restart) weekly summaries for one ward. */
+router.put('/summaries/preferences', authMiddleware, requireRole('parent'), async (req: Request, res: Response) => {
+  if (!(await summariesAvailable(res))) return;
+  const who = sessionOf(req);
+  if (!who) return res.status(403).json({ message: 'This account is not attached to an institute.' });
+  const studentId = String(req.body?.studentId || '');
+  if (!studentId || typeof req.body?.optOut !== 'boolean') {
+    return res.status(400).json({ message: 'studentId and optOut are required.' });
+  }
+  try {
+    const GuardianLink = (await import('../../models/GuardianLink')).default;
+    const { withoutTenantScope } = await import('../../core/tenancy');
+    const updated = await withoutTenantScope('parent:summary-preference', () =>
+      GuardianLink.findOneAndUpdate(
+        { orgId: who.orgId, parentId: who.id, studentId, status: 'verified' },
+        { $set: { summaryOptOut: req.body.optOut } },
+        { new: true },
+      ).lean(),
+    );
+    if (!updated) return res.status(404).json({ message: WARD_NOT_VERIFIED, code: 'WARD_NOT_VERIFIED' });
+    return res.json({ studentId, optOut: !!(updated as { summaryOptOut?: boolean }).summaryOptOut });
+  } catch {
+    return res.status(500).json({ message: 'Could not save your preference.' });
+  }
+});
+
 /** A verified ward's attendance (same records and counts the student sees). */
 router.get(
   '/wards/:studentId/attendance',

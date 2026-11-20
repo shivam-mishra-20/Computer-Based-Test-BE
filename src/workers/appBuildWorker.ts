@@ -31,6 +31,7 @@ registerTenancy();
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { connectDB } = require('../config/db') as typeof import('../config/db');
 const { closeRedis } = require('../config/redis') as typeof import('../config/redis');
+const { closeBullmqQueues } = require('../queues/pptPipelineQueue') as typeof import('../queues/pptPipelineQueue');
 const { startAppBuildWorker, stopAppBuildWorker } =
   require('./appBuildWorkerCore') as typeof import('./appBuildWorkerCore');
 const { reconcileOrphanedBuilds } = require('../core/platform/appBuilds') as typeof import('../core/platform/appBuilds');
@@ -63,6 +64,7 @@ async function main() {
   const shutdown = async (signal: string) => {
     console.log(`\n🛑 [appBuildWorker] ${signal} received. Shutting down gracefully...`);
     await stopAppBuildWorker();
+    await closeBullmqQueues();
     await closeRedis();
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const mongoose = require('mongoose');

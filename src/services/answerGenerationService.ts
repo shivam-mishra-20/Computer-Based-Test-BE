@@ -2,7 +2,7 @@ import { ai, fixLatexBackslashes } from '../ai';
 
 /**
  * Answer Generation Service
- * Uses the configured AI provider (NVIDIA primary, Ollama fallback) to solve
+ * Uses the AI gateway (zero-cost allowlisted models, with failover) to solve
  * questions of all types.
  */
 

@@ -21,7 +21,13 @@ import {
   buildPaperPreviewHtml,
 } from '../services/aiContent';
 import { pptFeaturesEnabled, PPT_DISABLED_MESSAGE } from '../config/features';
-import { uploadArtifact, deleteArtifact, stageSourceFile } from '../services/aiContent/artifactStore';
+import {
+  uploadArtifact,
+  deleteArtifact,
+  stageSourceFile,
+  artifactDownloadUrl,
+  withArtifactLinks,
+} from '../services/aiContent/artifactStore';
 import { enqueuePptPipelineJob, cancelPptPipelineJob } from '../queues/pptPipelineQueue';
 import { attachUsageSubject, refundForSubject, releaseRequestUsage } from '../core/subscriptions/usage';
 import { pptxBuilder, buildSlidesPreviewHtml } from '../services/aiContent/ppt/pptxBuilder';
@@ -30,6 +36,10 @@ import { renderSlidesPdf } from '../services/aiContent/ppt/pdfExport';
 import { coerceBlueprint } from '../services/aiContent/ppt/blueprint';
 import { normalizePptMode } from '../services/aiContent/ppt/modes';
 import BlueprintTemplate from '../models/BlueprintTemplate';
+import { jobStateOfGeneration } from '../queues/jobState';
+import { aiPolicyRefusal } from '../core/ai/featureGate';
+import type { AiFeatureKey } from '../ai/types';
+import { currentOrgId } from '../core/tenancy/context';
 import type { AiPptMode } from '../models/AiGeneration';
 import type {
   AiFeature,
@@ -166,7 +176,10 @@ async function runAndStore(params: {
     doc.mimeType = 'application/pdf';
     await doc.save();
 
-    return { generation: doc.toObject(), previewHtml: await buildPaperPreviewHtml(content.paper as any) };
+    return {
+      generation: await withArtifactLinks(doc.toObject()),
+      previewHtml: await buildPaperPreviewHtml(content.paper as any),
+    };
   } catch (err: any) {
     const message = err?.message || 'Generation failed';
     console.error(`[aiContent] ${feature} generation failed:`, err);
@@ -216,28 +229,46 @@ async function enqueuePptGeneration(params: {
   // The queued job decides whether this generation counted (refunded if it fails).
   await attachUsageSubject(req, 'AiGeneration', doc._id);
 
-  let stagedFileRef: { storagePath: string; mimeType: string; originalName: string } | undefined;
-  if (file) {
-    const ext = (file.originalname.toLowerCase().split('.').pop() || 'bin');
-    const storagePath = `ai-content/staging/${doc._id.toString()}/source.${ext}`;
-    await stageSourceFile(file.buffer, storagePath, file.mimetype);
-    stagedFileRef = { storagePath, mimeType: file.mimetype, originalName: file.originalname };
-  }
+  await failIfNotQueued(doc, async () => {
+    let stagedFileRef: { storagePath: string; mimeType: string; originalName: string } | undefined;
+    if (file) {
+      const ext = (file.originalname.toLowerCase().split('.').pop() || 'bin');
+      const storagePath = `ai-content/staging/${doc._id.toString()}/source.${ext}`;
+      await stageSourceFile(file.buffer, storagePath, file.mimetype);
+      stagedFileRef = { storagePath, mimeType: file.mimetype, originalName: file.originalname };
+    }
 
-  const jobId = await enqueuePptPipelineJob({
-    generationId: doc._id.toString(),
-    ownerId: owner.toString(),
-    mode,
-    phase: 'planning',
-    stagedFileRef,
-    // Normalized (field-name fallbacks + boolean coercion) — the doc's own
-    // `options` above keeps the raw client payload for history/audit fidelity.
-    options: toPptOptions(prompt, options),
+    return enqueuePptPipelineJob({
+      generationId: doc._id.toString(),
+      ownerId: owner.toString(),
+      mode,
+      phase: 'planning',
+      stagedFileRef,
+      // Normalized (field-name fallbacks + boolean coercion) — the doc's own
+      // `options` above keeps the raw client payload for history/audit fidelity.
+      options: toPptOptions(prompt, options),
+    });
   });
-  doc.jobId = jobId;
-  await doc.save();
 
   return { generation: doc.toObject() };
+}
+
+/**
+ * Stage + enqueue for a generation already saved as 'queued', and record the
+ * job id. If either step throws (storage or Redis down), the row is marked
+ * failed before the error reaches the route's 502: it used to stay 'queued'
+ * forever, a history entry no worker would ever pick up.
+ */
+async function failIfNotQueued(doc: any, enqueue: () => Promise<string>): Promise<void> {
+  try {
+    doc.jobId = await enqueue();
+    await doc.save();
+  } catch (err: any) {
+    doc.status = 'failed';
+    doc.error = 'Could not start the generation. Please try again.';
+    await doc.save().catch(() => undefined);
+    throw err;
+  }
 }
 
 /** Question papers run async by default (same queue/worker as ppt): a 5–15 min
@@ -267,25 +298,24 @@ async function enqueuePaperGeneration(params: {
   });
   await attachUsageSubject(req, 'AiGeneration', doc._id);
 
+  await failIfNotQueued(doc, async () => {
+    let stagedFileRef: { storagePath: string; mimeType: string; originalName: string } | undefined;
+    if (file) {
+      const ext = (file.originalname.toLowerCase().split('.').pop() || 'bin');
+      const storagePath = `ai-content/staging/${doc._id.toString()}/source.${ext}`;
+      await stageSourceFile(file.buffer, storagePath, file.mimetype);
+      stagedFileRef = { storagePath, mimeType: file.mimetype, originalName: file.originalname };
+    }
 
-  let stagedFileRef: { storagePath: string; mimeType: string; originalName: string } | undefined;
-  if (file) {
-    const ext = (file.originalname.toLowerCase().split('.').pop() || 'bin');
-    const storagePath = `ai-content/staging/${doc._id.toString()}/source.${ext}`;
-    await stageSourceFile(file.buffer, storagePath, file.mimetype);
-    stagedFileRef = { storagePath, mimeType: file.mimetype, originalName: file.originalname };
-  }
-
-  const jobId = await enqueuePptPipelineJob({
-    generationId: doc._id.toString(),
-    ownerId: owner.toString(),
-    feature: 'question_paper',
-    mode: 'generate', // required field; unused by the paper generator
-    stagedFileRef,
-    options: toPaperOptions(prompt, options) as any,
+    return enqueuePptPipelineJob({
+      generationId: doc._id.toString(),
+      ownerId: owner.toString(),
+      feature: 'question_paper',
+      mode: 'generate', // required field; unused by the paper generator
+      stagedFileRef,
+      options: toPaperOptions(prompt, options) as any,
+    });
   });
-  doc.jobId = jobId;
-  await doc.save();
 
   return { generation: doc.toObject() };
 }
@@ -299,6 +329,9 @@ export const generate = async (req: Request, res: Response) => {
         message: `Unsupported feature "${feature}". Use one of: ${VALID_FEATURES.join(', ')}.`,
       });
     }
+    // The institute's own switch (the 403 refunds the unit the meter reserved).
+    const switchedOff = await aiPolicyRefusal(currentOrgId(), feature as AiFeatureKey);
+    if (switchedOff) return res.status(403).json({ success: false, ...switchedOff, feature });
 
     const file = (req as any).file as UploadFile | undefined;
     const options = parseOptions(req.body?.options);
@@ -371,7 +404,7 @@ export const cancel = async (req: Request, res: Response) => {
     await doc.save();
     // Cancelled before it produced anything: not counted against the plan.
     await refundForSubject('AiGeneration', doc._id, 'cancelled by user');
-    return res.json({ success: true, generation: doc.toObject() });
+    return res.json({ success: true, generation: { ...doc.toObject(), jobState: jobStateOfGeneration(doc) } });
   } catch (err: any) {
     console.error('[aiContent] cancel failed:', err);
     return res.status(500).json({ success: false, message: 'Failed to cancel' });
@@ -416,15 +449,24 @@ export const approveBlueprint = async (req: Request, res: Response) => {
     doc.error = undefined;
     await doc.save();
 
-    const jobId = await enqueuePptPipelineJob({
-      generationId: doc._id.toString(),
-      ownerId: owner.toString(),
-      mode: normalizePptMode(doc.mode),
-      phase: 'generation',
-      options: toPptOptions(doc.inputPrompt, (doc.options as Record<string, any>) || {}),
-    });
-    doc.jobId = jobId;
-    await doc.save();
+    try {
+      doc.jobId = await enqueuePptPipelineJob({
+        generationId: doc._id.toString(),
+        ownerId: owner.toString(),
+        mode: normalizePptMode(doc.mode),
+        phase: 'generation',
+        options: toPptOptions(doc.inputPrompt, (doc.options as Record<string, any>) || {}),
+      });
+      await doc.save();
+    } catch (enqueueErr) {
+      // Back to the plan, not 'queued': this route only accepts
+      // 'awaiting_approval', so a stuck 'queued' row could never be approved
+      // again and the teacher's edited blueprint was stranded.
+      doc.status = 'awaiting_approval';
+      doc.blueprintApprovedAt = undefined;
+      await doc.save().catch(() => undefined);
+      throw enqueueErr;
+    }
 
     return res.status(202).json({ success: true, generation: doc.toObject(), queued: true });
   } catch (err: any) {
@@ -505,11 +547,13 @@ export const listHistory = async (req: Request, res: Response) => {
     const filter: any = { createdBy: owner };
     if (feature && VALID_FEATURES.includes(feature)) filter.feature = feature;
 
-    const items = await AiGeneration.find(filter)
+    const rows = await AiGeneration.find(filter)
       .select('-contentJSON -blueprint -partialSlides') // keep the list light; fetch full doc on demand
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();
+    // The history list's Download button reads artifactUrl straight off a row.
+    const items = await Promise.all(rows.map((row) => withArtifactLinks(row)));
     return res.json({ success: true, items, total: items.length });
   } catch (err: any) {
     console.error('[aiContent] listHistory failed:', err);
@@ -531,7 +575,10 @@ export const getHistory = async (req: Request, res: Response) => {
         .select('-contentJSON -partialSlides')
         .lean();
       if (!light) return res.status(404).json({ success: false, message: 'Not found' });
-      return res.json({ success: true, generation: light });
+      // Unsigned while running (there is no artifact yet); signed once there is.
+      const generation =
+        light.artifactUrl || light.pdfArtifactUrl ? await withArtifactLinks(light) : { ...light, jobState: jobStateOfGeneration(light) };
+      return res.json({ success: true, generation });
     }
 
     const doc = await AiGeneration.findOne({ _id: req.params.id, createdBy: owner }).lean();
@@ -554,7 +601,7 @@ export const getHistory = async (req: Request, res: Response) => {
     } catch {
       /* preview is best-effort */
     }
-    return res.json({ success: true, generation: doc, previewHtml });
+    return res.json({ success: true, generation: await withArtifactLinks(doc), previewHtml });
   } catch (err: any) {
     console.error('[aiContent] getHistory failed:', err);
     return res.status(500).json({ success: false, message: 'Failed to load item' });
@@ -599,7 +646,9 @@ export const exportPdf = async (req: Request, res: Response) => {
     const fileName = (doc.fileName || 'presentation.pptx').replace(/\.pptx$/i, '') + '.pdf';
 
     if (doc.pdfArtifactUrl) {
-      return res.json({ success: true, url: doc.pdfArtifactUrl, fileName });
+      const cachedUrl = await artifactDownloadUrl(doc.pdfArtifactUrl);
+      if (cachedUrl) return res.json({ success: true, url: cachedUrl, fileName });
+      // Unsignable (object deleted, storage error): render it again below.
     }
 
     const cj = doc.contentJSON as any;
@@ -619,7 +668,11 @@ export const exportPdf = async (req: Request, res: Response) => {
     doc.pdfStoragePath = stored.storagePath;
     await doc.save();
 
-    return res.json({ success: true, url: stored.url, fileName });
+    const url = await artifactDownloadUrl(stored.url);
+    if (!url) {
+      return res.status(500).json({ success: false, message: 'The PDF was created but a download link could not be. Please try again.' });
+    }
+    return res.json({ success: true, url, fileName });
   } catch (err: any) {
     console.error('[aiContent] exportPdf failed:', err);
     return res.status(500).json({ success: false, message: err?.message || 'PDF export failed. Please try again.' });
@@ -637,6 +690,8 @@ export const regenerate = async (req: Request, res: Response) => {
     if (prev.feature === 'ppt' && !pptFeaturesEnabled()) {
       return res.status(503).json({ success: false, message: PPT_DISABLED_MESSAGE });
     }
+    const switchedOff = await aiPolicyRefusal(currentOrgId(), prev.feature as AiFeatureKey);
+    if (switchedOff) return res.status(403).json({ success: false, ...switchedOff, feature: prev.feature });
 
     const hasInputs = !!(prev.inputPrompt || (prev.options && Object.keys(prev.options).length));
 
@@ -703,7 +758,7 @@ export const regenerate = async (req: Request, res: Response) => {
         newDoc.fileName = prev.fileName || `${prev.feature}.${ext}`;
         newDoc.mimeType = mimeType;
         await newDoc.save();
-        return res.status(201).json({ success: true, generation: newDoc.toObject(), previewHtml });
+        return res.status(201).json({ success: true, generation: await withArtifactLinks(newDoc.toObject()), previewHtml });
       } catch (err: any) {
         newDoc.status = 'failed';
         newDoc.error = err?.message || 'Re-render failed';
@@ -734,15 +789,15 @@ export const regenerate = async (req: Request, res: Response) => {
           pipeline: { currentStage: '', stages: [], warnings: [] },
         });
         await attachUsageSubject(req, 'AiGeneration', newDoc._id);
-        const jobId = await enqueuePptPipelineJob({
-          generationId: newDoc._id.toString(),
-          ownerId: owner2.toString(),
-          mode: normalizePptMode(prev.mode),
-          phase: 'generation',
-          options: toPptOptions(prev.inputPrompt, (prev.options as Record<string, any>) || {}),
-        });
-        newDoc.jobId = jobId;
-        await newDoc.save();
+        await failIfNotQueued(newDoc, () =>
+          enqueuePptPipelineJob({
+            generationId: newDoc._id.toString(),
+            ownerId: owner2.toString(),
+            mode: normalizePptMode(prev.mode),
+            phase: 'generation',
+            options: toPptOptions(prev.inputPrompt, (prev.options as Record<string, any>) || {}),
+          }),
+        );
         return res.status(202).json({ success: true, generation: newDoc.toObject(), queued: true });
       }
 

@@ -111,6 +111,12 @@ export interface IInvoice extends Document {
   registrationId?: Types.ObjectId;
   /** Paid back through refunds, in paise. The invoice stays paid; the document shows it. */
   refundedMinor?: number;
+  /**
+   * Taken off at payment by a Cashfree offer (a coupon set up in the Cashfree
+   * dashboard). The invoice is paid in full: what was collected plus this.
+   * The supply value — and any GST on it — is the invoice total, unchanged.
+   */
+  offerDiscount?: { amountMinor: number; label?: string };
   /** What the order was, as the institute chose it. */
   order?: {
     kind: 'new' | 'renewal' | 'upgrade' | 'downgrade';
@@ -205,6 +211,7 @@ const invoiceSchema = new Schema<IInvoice>(
     origin: { type: String, enum: ['self-serve', 'registration'] },
     registrationId: { type: Schema.Types.ObjectId, ref: 'OrganizationRegistration' },
     refundedMinor: { type: Number, default: 0, min: 0 },
+    offerDiscount: { type: { amountMinor: { type: Number, min: 0 }, label: String }, _id: false, required: false },
     order: {
       type: {
         kind: { type: String, enum: ['new', 'renewal', 'upgrade', 'downgrade'] },

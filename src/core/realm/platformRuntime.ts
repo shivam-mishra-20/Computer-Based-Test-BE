@@ -6,7 +6,7 @@
  * PLATFORM_MONGODB_URI is configured, and forwards /platform-api/* to it
  * (platformGateway.ts). The runtime listens on loopback only, on a port the OS
  * picks, and reports that port back over IPC once it is serving. If it exits,
- * /platform-api/* answers 503 while it is restarted — /api/* never notices.
+ * /platform-api/* answers 503 until the parent is restarted — /api/* never notices.
  */
 
 import { fork, type ChildProcess } from 'child_process';
@@ -22,7 +22,6 @@ interface RuntimeState {
   gatewayKey: string;
   child: ChildProcess | null;
   stopping: boolean;
-  restarts: number;
 }
 
 const state: RuntimeState = {
@@ -33,14 +32,11 @@ const state: RuntimeState = {
   gatewayKey: crypto.randomBytes(32).toString('hex'),
   child: null,
   stopping: false,
-  restarts: 0,
 };
 
-/** Where /platform-api/* goes right now. `port: null` means starting or restarting. */
+/** Where /platform-api/* goes right now. `port: null` means starting or stopped. */
 export function platformRuntimeTarget(): { configured: boolean; port: number | null; gatewayKey: string; restarts: number } {
-  // `restarts` counts CONSECUTIVE restarts — it returns to 0 once the runtime
-  // is serving again — so a non-zero value on a monitor means a crash loop.
-  return { configured: state.configured, port: state.port, gatewayKey: state.gatewayKey, restarts: state.restarts };
+  return { configured: state.configured, port: state.port, gatewayKey: state.gatewayKey, restarts: 0 };
 }
 
 /**
@@ -61,6 +57,7 @@ export function startPlatformRuntime(
     state.configured = false;
     return false;
   }
+  if (state.configured) return true;
   const env = platformRuntimeEnv(configured, { primary: options.primary, gatewayKey: state.gatewayKey });
   state.configured = true;
   state.stopping = false;
@@ -80,7 +77,6 @@ function spawn(env: NodeJS.ProcessEnv, entry: string): void {
     const msg = message as { type?: string; port?: unknown } | null;
     if (msg && msg.type === RUNTIME_LISTENING && typeof msg.port === 'number') {
       state.port = msg.port;
-      state.restarts = 0;
       console.log(
         `✅ [platform] /platform-api/* → platform runtime on 127.0.0.1:${msg.port} (database "${databaseNameOf(env.MONGO_URI)}")`,
       );
@@ -91,14 +87,10 @@ function spawn(env: NodeJS.ProcessEnv, entry: string): void {
     state.port = null;
     if (state.child === child) state.child = null;
     if (state.stopping) return;
-    const delay = Math.min(30_000, 1_000 * 2 ** Math.min(state.restarts, 5));
-    state.restarts += 1;
     console.error(
-      `❌ [platform] the platform runtime exited (${signal || `code ${code}`}); /platform-api/* answers 503 until it restarts in ${delay}ms. /api/* is unaffected.`,
+      `❌ [platform] the platform runtime exited (${signal || `code ${code}`}); ` +
+        '/platform-api/* answers 503 until the parent process is restarted. /api/* is unaffected.',
     );
-    setTimeout(() => {
-      if (!state.stopping) spawn(env, entry);
-    }, delay).unref();
   });
 }
 

@@ -1,3 +1,6 @@
+> **Superseded (2026-11-02).** NVIDIA NIM was removed; the AI layer now runs on Groq + OpenRouter
+> behind the provider-agnostic gateway described in `docs/ai-gateway.md`. Kept as a historical record.
+
 # AI Engine Migration — Google Gemini/Vertex/Vision + Groq → NVIDIA
 
 The cbt-exam-be AI layer was migrated from a mix of **Google Gemini**, **Vertex

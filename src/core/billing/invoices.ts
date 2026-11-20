@@ -143,7 +143,8 @@ export async function updateBillingProfile(input: Doc, actor: Actor): Promise<Do
     if (!isInvoicePrefix(input.invoicePrefix)) throw invalid('An invoice prefix is 1–5 letters or digits.', 'invoicePrefix');
     set.invoicePrefix = String(input.invoicePrefix).toUpperCase();
   }
-  if (input.paymentTermsDays !== undefined) {
+  // A blank box keeps the current terms; Number('') would quietly make them 0 days.
+  if (input.paymentTermsDays !== undefined && input.paymentTermsDays !== null && String(input.paymentTermsDays).trim() !== '') {
     const days = Number(input.paymentTermsDays);
     if (!Number.isInteger(days) || days < 0 || days > 90) throw invalid('Payment terms are 0 to 90 days.', 'paymentTermsDays');
     set.paymentTermsDays = days;
@@ -679,8 +680,18 @@ export interface SettleInput {
  * is recorded and applied exactly as a manual payment is — the subscription
  * becomes (or stays) active through the invoice's period — then the invoice is
  * marked paid. Retrying with the same reference is the same payment.
+ *
+ * `offer` is for a gateway's checkout only (core/billing/invoiceCheckout),
+ * never from a request body: a Cashfree offer took `discountMinor` off, so the
+ * payment (what was collected) plus the discount settles the balance.
  */
-export async function settleInvoice(invoiceId: string, input: SettleInput, actor: Actor, provider = 'manual') {
+export async function settleInvoice(
+  invoiceId: string,
+  input: SettleInput,
+  actor: Actor,
+  provider = 'manual',
+  offer: { discountMinor?: number; label?: string } = {},
+) {
   const invoice = await loadInvoice(invoiceId);
   const reference = String(input.reference ?? '').trim();
   const { Payment, Invoice } = models();
@@ -697,7 +708,8 @@ export async function settleInvoice(invoiceId: string, input: SettleInput, actor
 
   const balance = invoice.totalMinor - (invoice.amountPaidMinor ?? 0);
   const amountMinor = Math.round(Number(input.amount) * 100);
-  if (amountMinor !== balance) {
+  const discountMinor = Math.max(0, Math.round(Number(offer.discountMinor ?? 0)));
+  if (amountMinor + discountMinor !== balance) {
     throw new BillingError(400, 'PAYMENT_AMOUNT_MISMATCH', `The payment must settle the invoice in full: ₹${rupees(balance)}.`, {
       expected: balance / 100,
     });
@@ -749,7 +761,12 @@ export async function settleInvoice(invoiceId: string, input: SettleInput, actor
     Invoice.findOneAndUpdate(
       { _id: invoice._id, status: 'issued' },
       {
-        $set: { status: 'paid', paidAt: payment?.receivedAt ?? new Date(), amountPaidMinor: invoice.totalMinor },
+        $set: {
+          status: 'paid',
+          paidAt: payment?.receivedAt ?? new Date(),
+          amountPaidMinor: invoice.totalMinor,
+          ...(discountMinor > 0 ? { offerDiscount: { amountMinor: discountMinor, ...(offer.label ? { label: String(offer.label).slice(0, 120) } : {}) } } : {}),
+        },
         $addToSet: { paymentIds: payment?._id },
         $inc: { revision: 1 },
       },
@@ -757,7 +774,9 @@ export async function settleInvoice(invoiceId: string, input: SettleInput, actor
     ).lean(),
   );
   const current = paid ?? (await loadInvoice(invoiceId));
-  if (paid) await recordInvoiceEvent(paid, 'invoice_paid', actor, { paymentId: String(payment?._id), reference });
+  if (paid) {
+    await recordInvoiceEvent(paid, 'invoice_paid', actor, { paymentId: String(payment?._id), reference, ...(discountMinor > 0 ? { offerDiscountMinor: discountMinor } : {}) });
+  }
   return { invoice: invoiceView(current), payment, duplicate, lifecycle };
 }
 
@@ -788,6 +807,8 @@ export interface PaidInvoiceInput {
   paidAt: Date;
   registrationId?: string;
   notes?: string;
+  /** A Cashfree offer took this off at payment; the invoice is still for the total. */
+  offerDiscount?: { amountMinor: number; label?: string };
 }
 
 export async function issuePaidInvoice(input: PaidInvoiceInput, actor: Actor): Promise<Doc> {
@@ -826,6 +847,7 @@ export async function issuePaidInvoice(input: PaidInvoiceInput, actor: Actor): P
       paymentIds: [input.paymentId],
       origin: 'registration',
       ...(input.registrationId ? { registrationId: input.registrationId } : {}),
+      ...(input.offerDiscount && input.offerDiscount.amountMinor > 0 ? { offerDiscount: input.offerDiscount } : {}),
       notes: text(input.notes, 1000),
       createdBy: { id: actor.id, role: actor.role },
       issuedBy: { id: actor.id, role: actor.role },
@@ -932,7 +954,11 @@ export function renderInvoiceHtml(invoice: Doc): string {
   if (tax.sgstMinor) totals.push([`SGST ${(tax.ratePercent ?? 0) / 2}%`, tax.sgstMinor]);
   if (tax.igstMinor) totals.push([`IGST ${tax.ratePercent ?? 0}%`, tax.igstMinor]);
   totals.push(['Total', invoice.totalMinor]);
-  if (invoice.amountPaidMinor) totals.push(['Paid', invoice.amountPaidMinor]);
+  const offerMinor = Number(invoice.offerDiscount?.amountMinor ?? 0);
+  if (offerMinor > 0) {
+    totals.push([`Offer discount at payment${invoice.offerDiscount?.label ? ` (${invoice.offerDiscount.label})` : ''}`, offerMinor]);
+    totals.push(['Paid', Math.max(0, (invoice.amountPaidMinor ?? 0) - offerMinor)]);
+  } else if (invoice.amountPaidMinor) totals.push(['Paid', invoice.amountPaidMinor]);
   if (invoice.refundedMinor) totals.push(['Refunded', invoice.refundedMinor]);
   const stamp =
     invoice.status === 'void'

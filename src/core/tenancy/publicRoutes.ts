@@ -172,7 +172,9 @@ export const PUBLIC_ROUTE_ALLOWLIST: PublicRouteEntry[] = [
     classification: 'public-global',
     tenantData: true,
     reason: 'public:scholarship-browse',
-    justification: 'Scholarship tests are deliberately open to prospective students with no account.',
+    justification:
+      'Scholarship tests are deliberately open to prospective students with no account. ' +
+      'Private (link-only) papers are omitted unless the caller is staff (optional auth).',
   },
   {
     method: 'GET',
@@ -182,7 +184,7 @@ export const PUBLIC_ROUTE_ALLOWLIST: PublicRouteEntry[] = [
     reason: 'public:scholarship-browse',
     justification:
       'Single scholarship test detail, same open-by-design audience as the list. ' +
-      'Returns question metadata only; answers are never included.',
+      'Returns question metadata only; answers are never included. A private paper is 404 unless the caller is staff.',
   },
   {
     method: 'POST',

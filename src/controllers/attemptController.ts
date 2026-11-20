@@ -159,7 +159,7 @@ export const publishResultCtrl = async (req: Request, res: Response) => {
     const attempt = await publishResult(req.params.attemptId, !!req.body.publish);
     res.json(attempt);
   } catch (err: any) {
-    res.status(400).json({ message: err.message || 'Failed to publish result' });
+    res.status(err?.status || 400).json({ message: err.message || 'Failed to publish result', code: err?.code });
   }
 };
 

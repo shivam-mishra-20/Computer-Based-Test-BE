@@ -1,4 +1,5 @@
 import { requireStaffPermission } from '../../middlewares/requirePermission';
+import { requireAiPolicySwitch } from '../../core/ai/featureGate';
 import { Router } from 'express';
 import { authMiddleware} from '../../middlewares/authMiddleware';
 import { parseAnyFiles } from '../../middlewares/formData';
@@ -49,8 +50,8 @@ router.put('/questions/class/:class/:id', authMiddleware, requireModule('questio
 router.delete('/questions/class/:class/:id', authMiddleware, requireModule('questionBank'), requireStaffPermission('questions.delete'), deleteClassQuestionCtrl);
 
 // AI-powered question solving
-router.post('/questions/class/:class/solve-batch', authMiddleware, requireModule('ai'), requireStaffPermission('ai.generate'), aiLimiter, meterAi, solveBatchQuestionsCtrl);
-router.post('/questions/class/:class/:id/solve', authMiddleware, requireModule('ai'), requireStaffPermission('ai.generate'), aiLimiter, meterAi, solveClassQuestionCtrl);
+router.post('/questions/class/:class/solve-batch', authMiddleware, requireModule('ai'), requireStaffPermission('ai.generate'), requireAiPolicySwitch('ai_solve'), aiLimiter, meterAi, solveBatchQuestionsCtrl);
+router.post('/questions/class/:class/:id/solve', authMiddleware, requireModule('ai'), requireStaffPermission('ai.generate'), requireAiPolicySwitch('ai_solve'), aiLimiter, meterAi, solveClassQuestionCtrl);
 
 // On-demand subjective evaluation (teachers/admins)
 router.post('/evaluate/subjective', authMiddleware, requireModule('ai'), requireStaffPermission('ai.generate'), aiLimiter, meterAi, evaluateSubjective);

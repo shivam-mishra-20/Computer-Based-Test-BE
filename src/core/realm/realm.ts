@@ -143,12 +143,14 @@ export function platformJwtSecret(env: NodeJS.ProcessEnv = process.env): string 
 /** Redis names the platform runtime uses, so the two realms never share a queue, a room or a cache entry. */
 export function platformRedisNames(env: NodeJS.ProcessEnv = process.env): {
   aiQueue: string;
+  aiQueueNamespace: string;
   appBuildQueue: string;
   socketAdapterKey: string;
   keyNamespace: string;
 } {
   return {
     aiQueue: trimmed(env.PLATFORM_AI_QUEUE_NAME) ?? `${trimmed(env.AI_QUEUE_NAME) ?? 'ai-ppt-pipeline'}-platform`,
+    aiQueueNamespace: trimmed(env.PLATFORM_AI_QUEUE_NAMESPACE) ?? 'platform',
     // Mobile builds exist only on the platform, so its queue keeps the name
     // builds were already queued under.
     appBuildQueue: trimmed(env.PLATFORM_APP_BUILD_QUEUE_NAME) ?? trimmed(env.APP_BUILD_QUEUE_NAME) ?? 'app-builds',
@@ -203,8 +205,14 @@ export function platformRuntimeEnv(
   env.REALM_LISTEN_HOST = '127.0.0.1';
   env.REALM_GATEWAY_KEY = options.gatewayKey;
   env.REALM_INSTANCE_PRIMARY = options.primary ? 'true' : 'false';
+  // The embedded runtime is an API-only child. Worker ownership belongs to
+  // the explicit worker entrypoint, never to a server child, so an inherited
+  // WORKER_ROLE=api cannot be upgraded into a second consumer set.
+  env.WORKER_ROLE = 'api';
+  env.AI_WORKERS_EMBEDDED = 'false';
 
   env.AI_QUEUE_NAME = redis.aiQueue;
+  env.AI_QUEUE_NAMESPACE = redis.aiQueueNamespace;
   env.APP_BUILD_QUEUE_NAME = redis.appBuildQueue;
   env.SOCKET_ADAPTER_KEY = redis.socketAdapterKey;
   env.REDIS_KEY_NAMESPACE = redis.keyNamespace;
@@ -214,9 +222,8 @@ export function platformRuntimeEnv(
   // platform is deliberately given its own.
   env.ENABLE_CRON = configured.PLATFORM_ENABLE_CRON === 'true' ? 'true' : 'false';
   // The platform's AI jobs have their own queue and need their own worker.
-  env.PPT_WORKER_EMBEDDED =
-    trimmed(configured.PLATFORM_PPT_WORKER_EMBEDDED) ?? trimmed(configured.PPT_WORKER_EMBEDDED) ?? '';
-  env.APP_BUILD_WORKER_EMBEDDED = trimmed(configured.APP_BUILD_WORKER_EMBEDDED) ?? '';
+  env.PPT_WORKER_EMBEDDED = 'false';
+  env.APP_BUILD_WORKER_EMBEDDED = 'false';
 
   // CORS for the platform's own web hosts, when they differ.
   const platformCors = trimmed(configured.PLATFORM_CORS_ORIGIN);

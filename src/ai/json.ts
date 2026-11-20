@@ -1,7 +1,7 @@
 /**
  * Robust LLM-output → JSON helpers. Consolidates the repair strategies that
  * previously lived in aiQuestionGenerationService.parseGeneratedQuestions,
- * aiService, and ai-enhancer._parseJsonResponse, and adds nemotron-specific
+ * aiService, and ai-enhancer._parseJsonResponse, and adds reasoning-model-specific
  * reasoning-trace stripping.
  */
 
@@ -11,7 +11,7 @@
 const CONTROL_CHARS = new RegExp('[\\u0000-\\u001F\\u007F-\\u009F]', 'g');
 
 /**
- * Remove `<think>…</think>` reasoning blocks emitted by nemotron / qwen3 style
+ * Remove `<think>…</think>` reasoning blocks emitted by reasoning (qwen3-style)
  * reasoning models, plus markdown code fences. Safe on plain text.
  */
 export function stripReasoning(raw: string): string {

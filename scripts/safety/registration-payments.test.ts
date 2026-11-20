@@ -15,14 +15,20 @@ import {
   keyEnvironment,
   cashfreeTime,
   methodOfPaymentGroup,
+  offerLabelOf,
   orderRequestBody,
+  paidPaymentRecord,
   paymentGroupLabel,
+  reconcileOrderPayment,
   verifyWebhookSignature,
   webhookSignature,
   webhookTime,
 } from '../../src/core/billing/cashfree';
 import {
+  applicantView,
   buyerStateCodeOf,
+  collectedMinorOf,
+  gatewayOf,
   intervalOf,
   isEffective,
   newOrderId,
@@ -32,6 +38,7 @@ import {
   refundStatusOf,
   returnUrlFor,
   summarize,
+  underReview,
 } from '../../src/core/billing/registrationPayments';
 import { BillingError } from '../../src/core/billing/invoices';
 import { chargeStatusOf, mandateMethodOf, mandateRequestBody, mandateStatusOf } from '../../src/core/billing/cashfree';
@@ -259,6 +266,54 @@ function main() {
   const later = webhookSubject({ type: 'SUBSCRIPTION_STATUS_CHANGED', data: { subscription_details: { subscription_id: 'agm_1', subscription_status: 'ACTIVE' } } });
   const earlier = webhookSubject({ type: 'SUBSCRIPTION_STATUS_CHANGED', data: { subscription_details: { subscription_id: 'agm_1', subscription_status: 'BANK_APPROVAL_PENDING' } } });
   check('a later status of the same mandate is a new event, not a duplicate', later.eventId !== earlier.eventId);
+
+  section('paying an order: offers, surcharges and mismatches');
+  // The sandbox order that started this: ₹999, paid ₹949 by net banking with
+  // Cashfree's offer TC05EXCLMERCH (₹50 off), Cashfree status PAID.
+  const order999 = { order_amount: 999, order_currency: 'INR' };
+  const offerPayment = {
+    cf_payment_id: '1469222396708400128', payment_status: 'SUCCESS', payment_amount: 949, payment_currency: 'INR', payment_group: 'net_banking',
+    payment_offers: [{ offer_id: 'x', offer_type: 'DISCOUNT', offer_meta: { offer_title: 'TC05', offer_code: 'TC05EXCLMERCH' }, offer_redemption: { redemption_status: 'CLAIMED', discount_amount: 50, cashback_amount: 0 } }],
+    payment_surcharge: { payment_surcharge_service_charge: 0, payment_surcharge_service_tax: 0 },
+  };
+  const withOffer = reconcileOrderPayment(order999, offerPayment, 99900);
+  check('a coupon Cashfree applied still pays the order', withOffer.ok === true);
+  check('…collecting what was actually paid', withOffer.ok === true && withOffer.collectedMinor === 94900 && withOffer.discountMinor === 5000);
+  check('…and naming the offer', withOffer.ok === true && offerLabelOf(withOffer.offers) === 'TC05EXCLMERCH');
+  check('the exact amount, no offer, pays', reconcileOrderPayment(order999, { cf_payment_id: 1, payment_status: 'SUCCESS', payment_amount: 999 }, 99900).ok === true);
+  check('short with no offer to explain it does not pay', reconcileOrderPayment(order999, { cf_payment_id: 1, payment_status: 'SUCCESS', payment_amount: 949 }, 99900).ok === false);
+  check('an offer that was not claimed does not count', reconcileOrderPayment(order999, { ...offerPayment, payment_offers: [{ ...offerPayment.payment_offers[0], offer_redemption: { redemption_status: 'FAILED', discount_amount: 50 } }] }, 99900).ok === false);
+  check('an offer bigger than the shortfall does not pay', reconcileOrderPayment(order999, { ...offerPayment, payment_amount: 979 }, 99900).ok === false);
+  check('a cashback (money later, nothing off now) does not cover a short payment', reconcileOrderPayment(order999, { ...offerPayment, payment_offers: [{ offer_redemption: { redemption_status: 'CLAIMED', discount_amount: 0, cashback_amount: 50 } }] }, 99900).ok === false);
+  check('a surcharge on top still pays, and is not counted as ours', (() => {
+    const r = reconcileOrderPayment(order999, { cf_payment_id: 1, payment_status: 'SUCCESS', payment_amount: 1018.5, payment_surcharge: { payment_surcharge_service_charge: 16.53, payment_surcharge_service_tax: 2.97 } }, 99900);
+    return r.ok === true && r.collectedMinor === 99900 && r.surchargeMinor === 1950;
+  })());
+  check('an order for another amount never pays', reconcileOrderPayment({ order_amount: 1, order_currency: 'INR' }, { cf_payment_id: 1, payment_status: 'SUCCESS', payment_amount: 1 }, 99900).ok === false);
+  check('an order in another currency never pays', reconcileOrderPayment({ order_amount: 999, order_currency: 'USD' }, { cf_payment_id: 1, payment_status: 'SUCCESS', payment_amount: 999, payment_currency: 'USD' }, 99900).ok === false);
+  check('a payment in another currency never pays', reconcileOrderPayment(order999, { cf_payment_id: 1, payment_status: 'SUCCESS', payment_amount: 999, payment_currency: 'USD' }, 99900).ok === false);
+  check('a 100% discount (nothing collected) is not paid', reconcileOrderPayment(order999, { ...offerPayment, payment_amount: 0, payment_offers: [{ offer_redemption: { redemption_status: 'CLAIMED', discount_amount: 999 } }] }, 99900).ok === false);
+  check('a payment that did not succeed never pays', reconcileOrderPayment(order999, { ...offerPayment, payment_status: 'PENDING' }, 99900).ok === false);
+  check('the reason for a mismatch is kept for staff', (() => {
+    const r = reconcileOrderPayment(order999, { cf_payment_id: 1, payment_status: 'SUCCESS', payment_amount: 949 }, 99900);
+    return r.ok === false && /949/.test(r.reason) && /999/.test(r.reason);
+  })());
+  const reconciled = withOffer as Extract<typeof withOffer, { ok: true }>;
+  const stored = paidPaymentRecord({ state: 'paid', payment: offerPayment, paidAt: new Date('2026-10-29T06:45:29Z'), collectedMinor: reconciled.collectedMinor, discountMinor: reconciled.discountMinor, surchargeMinor: reconciled.surchargeMinor, offers: reconciled.offers });
+  check('the stored payment is what was collected, with the offer beside it', stored.amountMinor === 94900 && stored.discountMinor === 5000 && stored.offers?.[0]?.code === 'TC05EXCLMERCH' && stored.method === 'bank_transfer');
+  const paidRp = { status: 'paid', orderId: 'ag_x', totalMinor: 99900, payment: stored };
+  check('a refund can be at most what was collected', collectedMinorOf(paidRp) === 94900);
+  check('an older record without an offer: the order total', collectedMinorOf({ status: 'paid', totalMinor: 99900, payment: { amountMinor: 99900 } }) === 99900);
+  check('the Payment carries the order and the offer', JSON.stringify(gatewayOf('ag_x', stored)) === JSON.stringify({ kind: 'order', orderId: 'ag_x', discountMinor: 5000, offerCodes: ['TC05EXCLMERCH'] }));
+  check('no offer: the Payment carries only the order', JSON.stringify(gatewayOf('ag_x', { amountMinor: 99900 })) === JSON.stringify({ kind: 'order', orderId: 'ag_x' }));
+  const applicantPaid = applicantView(paidRp)!;
+  check('the applicant sees what they paid and the offer', applicantPaid.paidMinor === 94900 && applicantPaid.discountMinor === 5000 && applicantPaid.offer === 'TC05EXCLMERCH');
+  const mismatched = { status: 'pending', orderId: 'ag_y', totalMinor: 99900, providerStatus: 'PAID_MISMATCH' };
+  check('paid at Cashfree but not for this order: under review', underReview(mismatched) && applicantView(mismatched)!.status === 'review');
+  check('…not merely pending', !underReview({ status: 'pending', providerStatus: 'ACTIVE' }) && applicantView({ status: 'pending', providerStatus: 'ACTIVE' })!.status === 'pending');
+  check('…and never once it is paid', !underReview({ status: 'paid', providerStatus: 'PAID_MISMATCH' }));
+  check('the queue shows it before an open checkout', summarize([{ status: 'pending', providerStatus: 'ACTIVE', createdAt: new Date() }, mismatched]).state === 'review');
+  check('a payment that does count outranks it', summarize([mismatched, { status: 'paid', paidAt: new Date() }]).state === 'paid');
 
   section('public address for Cashfree callbacks');
   const savedBase = process.env.PUBLIC_API_BASE_URL;

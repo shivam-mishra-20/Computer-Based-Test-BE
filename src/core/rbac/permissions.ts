@@ -46,6 +46,9 @@ export const PERMISSIONS = [
   // Institute-wide actions that were admin-only by role name. Each has its own
   // permission so converting the route did not quietly hand it to teachers.
   'holidays.manage', 'eod.review', 'notifications.send', 'enquiries.manage',
+  // Permanently deleting a family's admission record and its documents. Apart
+  // from enquiries.manage so a Front Desk can run admissions but not erase them.
+  'enquiries.delete',
 
   'analytics.read', 'reports.read', 'reports.export',
 

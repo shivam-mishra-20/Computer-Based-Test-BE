@@ -12,8 +12,10 @@
  *           end and a 1-student plan — keeps exactly the access it had.
  *   SWEEP   for the concurrent-sweep check.
  *
- * AI runs against a fake model server on loopback (AI_PROVIDER=ollama), so a
- * generation can genuinely succeed or fail without any external service.
+ * AI runs against a fake OpenAI-compatible server on loopback, wired in as the
+ * Groq route (GROQ_BASE_URL) with an allowlisted model id, so a generation can
+ * genuinely succeed or fail through the real gateway without any external
+ * service.
  *
  * Loopback MongoDB only, on a database this suite owns and drops at the end:
  *   SCRATCH_DB_NAME=iso_platform_scratch_usage SCRATCH_ALLOW_NEW_DB=true \
@@ -37,7 +39,7 @@ function loopbackOnly(uri: string) {
   }
 }
 
-/** A stand-in for an Ollama server: answers /api/chat, or fails on demand. */
+/** A stand-in for an OpenAI-compatible provider: answers /chat/completions, or fails on demand. */
 function fakeModel() {
   const state = { mode: 'ok' as 'ok' | 'fail', calls: 0 };
   const server = http.createServer((req, res) => {
@@ -53,10 +55,16 @@ function fakeModel() {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
-          model: 'fake',
-          created_at: new Date().toISOString(),
-          message: { role: 'assistant', content: JSON.stringify({ text: 'What is 2 + 2?', type: 'short', explanation: 'four' }) },
-          done: true,
+          id: 'fake',
+          object: 'chat.completion',
+          choices: [
+            {
+              index: 0,
+              finish_reason: 'stop',
+              message: { role: 'assistant', content: JSON.stringify({ text: 'What is 2 + 2?', type: 'short', explanation: 'four' }) },
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
         }),
       );
     });
@@ -105,9 +113,20 @@ async function main() {
 
   const mode = process.env.E2E_TENANT_ENFORCEMENT || 'warn';
   const app = await bootScratchApp({
-    AI_PROVIDER: 'ollama',
-    OLLAMA_HOST: `http://127.0.0.1:${modelPort}`,
-    OLLAMA_MODEL: 'fake',
+    AI_PRIMARY_PROVIDER: 'groq',
+    AI_SECONDARY_PROVIDER: 'groq',
+    GROQ_ENABLED: 'true',
+    GROQ_API_KEY: 'loopback-fake-key',
+    GROQ_BASE_URL: `http://127.0.0.1:${modelPort}`,
+    GROQ_MODEL_TEXT: 'openai/gpt-oss-20b',
+    GROQ_MODEL_FAST: 'openai/gpt-oss-20b',
+    // Keep the loopback run off the real quota counters.
+    GROQ_LIMIT_RPM: '0',
+    GROQ_LIMIT_TPM: '0',
+    GROQ_LIMIT_RPD: '0',
+    AI_MAX_RETRIES: '0',
+    OPENROUTER_ENABLED: 'false',
+    GEMINI_ENABLED: 'false',
     AI_RATE_LIMIT_MAX: '5000',
     ALLOW_PUBLIC_REGISTER: 'true',
     USAGE_LOCK_WAIT_MS: '3000',

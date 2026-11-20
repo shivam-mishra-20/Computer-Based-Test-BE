@@ -43,6 +43,12 @@ export interface IUsageRecord extends Document {
   subject?: { type: string; id: string };
   actor?: { id?: string; role?: string };
   metadata?: Record<string, unknown>;
+  /**
+   * Caller-chosen key that makes a reservation idempotent: a second reserve
+   * with the same (org, meter, key) returns the first reservation instead of
+   * charging again — a retried request or a duplicate job is never billed twice.
+   */
+  idempotencyKey?: string;
   createdAt: Date;
 }
 
@@ -68,6 +74,7 @@ const usageRecordSchema = new Schema<IUsageRecord>(
       _id: false,
     },
     metadata: { type: Schema.Types.Mixed },
+    idempotencyKey: { type: String },
   },
   { timestamps: { createdAt: true, updatedAt: false }, tenantScoped: false } as never,
 );
@@ -76,6 +83,12 @@ const usageRecordSchema = new Schema<IUsageRecord>(
 usageRecordSchema.index({ orgId: 1, meter: 1, periodStart: -1 });
 // One refund per reservation, whichever failure path gets there first.
 usageRecordSchema.index({ refundOf: 1 }, { unique: true, partialFilterExpression: { refundOf: { $exists: true } } });
+// One reservation per idempotency key. Partial: rows without a key (every row
+// written before 2026-10-31) are untouched by it.
+usageRecordSchema.index(
+  { orgId: 1, meter: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { kind: 'reservation', idempotencyKey: { $exists: true } } },
+);
 // Finding the reservation behind a failed job.
 usageRecordSchema.index({ 'subject.type': 1, 'subject.id': 1 }, { partialFilterExpression: { 'subject.id': { $exists: true } } });
 

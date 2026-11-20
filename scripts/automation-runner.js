@@ -39,7 +39,7 @@ class AutomationRunner {
   constructor() {
     this.epubParser = new EPUBParser();
     this.pdfParser = new PDFParser();
-    this.aiEnhancer = createEnhancer(process.env.AI_PROVIDER || 'ollama');
+    this.aiEnhancer = createEnhancer(); // uses the AI_RUNNER_* route the server passed
     this.stats = {
       booksProcessed: 0,
       booksSucceeded: 0,

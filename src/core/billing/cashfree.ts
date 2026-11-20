@@ -228,6 +228,15 @@ export interface CashfreePayment {
   payment_group?: string | null;
   payment_message?: string | null;
   error_details?: { error_description?: string; error_reason?: string } | null;
+  /** Offers (coupons, discounts) Cashfree applied at checkout — configured in its dashboard, not by us. */
+  payment_offers?: {
+    offer_id?: string;
+    offer_type?: string;
+    offer_meta?: { offer_title?: string; offer_code?: string } | null;
+    offer_redemption?: { redemption_status?: string; discount_amount?: number; cashback_amount?: number } | null;
+  }[] | null;
+  /** A convenience fee charged to the payer on top of the order. */
+  payment_surcharge?: { payment_surcharge_service_charge?: number; payment_surcharge_service_tax?: number } | null;
 }
 
 export interface CashfreeRefund {
@@ -329,30 +338,103 @@ export function getRefund(orderId: string, refundId: string, config?: CashfreeCo
 
 const minorOfRupees = (rupees: unknown) => Math.round(Number(rupees) * 100);
 
+/** An offer Cashfree applied to a payment, as we record it. */
+export interface AppliedOffer {
+  code?: string;
+  title?: string;
+  discountMinor: number;
+}
+
+export type Reconciled =
+  | {
+      ok: true;
+      /** What the payer actually paid towards the order (the surcharge excluded): what can be refunded. */
+      collectedMinor: number;
+      /** Taken off at checkout by Cashfree offers; the order counts as paid in full. */
+      discountMinor: number;
+      surchargeMinor: number;
+      offers: AppliedOffer[];
+    }
+  | { ok: false; reason: string };
+
+const CLAIMED = new Set(['CLAIMED', 'SUCCESS', 'REDEEMED', 'APPLIED']);
+
+/**
+ * Does this SUCCESS payment pay the order we created, in full? The order must
+ * be for exactly the expected amount and currency, and the payment must make
+ * it up exactly: what the payer paid, less any surcharge, plus the discounts
+ * of the offers Cashfree says were claimed. A coupon set up in the Cashfree
+ * dashboard therefore still pays an order; a payment short by anything
+ * Cashfree does not account for does not.
+ */
+export function reconcileOrderPayment(
+  order: Pick<CashfreeOrder, 'order_amount' | 'order_currency'>,
+  payment: CashfreePayment,
+  expectedMinor: number,
+  currency = 'INR',
+): Reconciled {
+  const want = String(currency || 'INR').toUpperCase();
+  if (String(payment.payment_status).toUpperCase() !== 'SUCCESS') return { ok: false, reason: 'the payment did not succeed' };
+  if (String(order.order_currency || 'INR').toUpperCase() !== want || String(payment.payment_currency || order.order_currency || 'INR').toUpperCase() !== want) {
+    return { ok: false, reason: 'the currency differs' };
+  }
+  const orderMinor = minorOfRupees(order.order_amount);
+  if (orderMinor !== expectedMinor) return { ok: false, reason: `the order is for ${orderMinor / 100}, expected ${expectedMinor / 100}` };
+  const paidMinor = minorOfRupees(payment.payment_amount);
+  const s = payment.payment_surcharge ?? {};
+  const surchargeMinor = minorOfRupees(s.payment_surcharge_service_charge ?? 0) + minorOfRupees(s.payment_surcharge_service_tax ?? 0);
+  const offers: AppliedOffer[] = (Array.isArray(payment.payment_offers) ? payment.payment_offers : [])
+    .filter((o) => CLAIMED.has(String(o?.offer_redemption?.redemption_status ?? '').toUpperCase()))
+    .map((o) => ({
+      ...(o.offer_meta?.offer_code ? { code: String(o.offer_meta.offer_code).slice(0, 60) } : {}),
+      ...(o.offer_meta?.offer_title ? { title: String(o.offer_meta.offer_title).slice(0, 120) } : {}),
+      discountMinor: minorOfRupees(o.offer_redemption?.discount_amount ?? 0),
+    }))
+    .filter((o) => o.discountMinor > 0);
+  const discountMinor = offers.reduce((sum, o) => sum + o.discountMinor, 0);
+  const collectedMinor = paidMinor - surchargeMinor;
+  if (!Number.isFinite(paidMinor) || surchargeMinor < 0 || collectedMinor <= 0 || discountMinor >= orderMinor) {
+    return { ok: false, reason: 'the payment amounts are not valid' };
+  }
+  if (collectedMinor + discountMinor !== orderMinor) {
+    return {
+      ok: false,
+      reason: `paid ${paidMinor / 100}${surchargeMinor ? ` (surcharge ${surchargeMinor / 100})` : ''}${discountMinor ? ` with ${discountMinor / 100} off` : ''} for an order of ${orderMinor / 100}`,
+    };
+  }
+  return { ok: true, collectedMinor, discountMinor, surchargeMinor, offers };
+}
+
 export type PaidOrderCheck =
-  | { state: 'paid'; payment: CashfreePayment; paidAt: Date }
-  | { state: 'mismatch'; order: CashfreeOrder }
+  | ({ state: 'paid'; payment: CashfreePayment; paidAt: Date } & Omit<Extract<Reconciled, { ok: true }>, 'ok'>)
+  | { state: 'mismatch'; order: CashfreeOrder; reason: string }
   | { state: 'pending'; attempt: CashfreePayment | null; order: CashfreeOrder }
   | { state: 'closed'; order: CashfreeOrder };
 
 /**
  * Is this order paid — for exactly what it was created for? The only test any
- * checkout uses: Cashfree says PAID, a SUCCESS payment exists, and the order's
- * and the payment's amounts and currency equal what we expected. Asked from
+ * checkout uses: Cashfree says PAID, and a SUCCESS payment pays the order in
+ * full (reconcileOrderPayment — an offer Cashfree applied counts). Asked from
  * the server; a browser or a webhook body never answers it.
  */
 export async function checkPaidOrder(orderId: string, expectedMinor: number, currency = 'INR', config?: CashfreeConfig): Promise<PaidOrderCheck> {
   const order = await getOrder(orderId, config);
   if (order.order_status === 'PAID') {
     const payments = await getOrderPayments(orderId, config);
-    const success = payments.find((p) => String(p.payment_status).toUpperCase() === 'SUCCESS');
-    const ok =
-      Boolean(success) &&
-      minorOfRupees(order.order_amount) === expectedMinor &&
-      minorOfRupees(success!.payment_amount) === expectedMinor &&
-      String(order.order_currency || 'INR').toUpperCase() === String(currency || 'INR').toUpperCase();
-    if (!ok) return { state: 'mismatch', order };
-    return { state: 'paid', payment: success!, paidAt: new Date(success!.payment_completion_time || success!.payment_time || Date.now()) };
+    const successes = payments.filter((p) => String(p.payment_status).toUpperCase() === 'SUCCESS');
+    if (!successes.length) return { state: 'mismatch', order, reason: 'Cashfree says PAID but lists no successful payment' };
+    let reason = '';
+    for (const success of successes) {
+      const r = reconcileOrderPayment(order, success, expectedMinor, currency);
+      if ('reason' in r) {
+        reason = r.reason;
+        continue;
+      }
+      const { ok: _ok, ...amounts } = r;
+      void _ok;
+      return { state: 'paid', payment: success, paidAt: new Date(success.payment_completion_time || success.payment_time || Date.now()), ...amounts };
+    }
+    return { state: 'mismatch', order, reason };
   }
   if (order.order_status === 'ACTIVE') {
     const payments = await getOrderPayments(orderId, config).catch(() => [] as CashfreePayment[]);
@@ -576,6 +658,28 @@ export function methodOfPaymentGroup(group: unknown): 'upi' | 'card' | 'bank_tra
   if (g.includes('card')) return 'card';
   if (g === 'net_banking' || g === 'bank_transfer') return 'bank_transfer';
   return 'other';
+}
+
+/** "TC05EXCLMERCH" — the codes (or titles) of the offers applied, for invoices and receipts. */
+export function offerLabelOf(offers: AppliedOffer[] | undefined | null): string | undefined {
+  const names = (offers ?? []).map((o) => o.code || o.title).filter(Boolean) as string[];
+  return names.length ? names.join(', ').slice(0, 120) : undefined;
+}
+
+/** What a checkout stores about the payment that paid its order (checkPaidOrder said `paid`). */
+export function paidPaymentRecord(check: Extract<PaidOrderCheck, { state: 'paid' }>) {
+  const p = check.payment;
+  return {
+    cfPaymentId: String(p.cf_payment_id),
+    method: methodOfPaymentGroup(p.payment_group),
+    group: p.payment_group ?? undefined,
+    bankReference: p.bank_reference ?? undefined,
+    message: p.payment_message ?? undefined,
+    amountMinor: check.collectedMinor,
+    ...(check.discountMinor > 0 ? { discountMinor: check.discountMinor, offers: check.offers } : {}),
+    ...(check.surchargeMinor > 0 ? { surchargeMinor: check.surchargeMinor } : {}),
+    paidAt: check.paidAt,
+  };
 }
 
 /** A readable name for the payment group, for staff screens and receipts. */

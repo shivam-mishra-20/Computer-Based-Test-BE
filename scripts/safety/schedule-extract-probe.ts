@@ -1,7 +1,7 @@
 /**
  * Live probe: what does the REAL vision model return for the REAL fixture?
  *
- * Diagnosis-only. Calls NVIDIA exactly as the route does, prints the image
+ * Diagnosis-only. Calls the AI gateway exactly as the route does, prints the image
  * measurements and the RAW response, and writes the response to the scratchpad
  * for inspection. Touches no database and no storage.
  *
@@ -14,7 +14,7 @@
 import 'dotenv/config';
 import { readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { ai, aiConfig } from '../../src/ai';
+import { ai, pickModel } from '../../src/ai';
 import {
   prepareScheduleImageForVision,
   visionImageDiagnostics,
@@ -70,7 +70,7 @@ async function main() {
   console.log(
     '\n── model ────────────────────────────────────────────────────',
   );
-  console.log('  model:', aiConfig.nvidia.scheduleVisionModel);
+  console.log('  route: gateway vision task (provider/model printed with the response)');
 
   const started = Date.now();
   console.log(
@@ -82,14 +82,13 @@ async function main() {
     useFixed ? FIXED_PROMPT : CURRENT_PROMPT,
     [{ data: prepared.buffer, mimeType: prepared.mimeType }],
     {
-      model: aiConfig.nvidia.scheduleVisionModel,
+      model: pickModel('vision'),
       maxTokens: 6000,
       temperature: 0,
       json: true,
       reasoning: 'off',
       maxDurationMs: 150000,
-      maxOutputChars: 24000,
-      maxStreamChunks: 14000,
+      feature: 'timetable',
       label: 'schedule-probe',
     },
   );
@@ -106,7 +105,8 @@ async function main() {
         length: text.length,
         finishReason: res.finishReason,
         completionTokens: res.usage?.completionTokens,
-        streamChunks: res.streamChunks,
+        provider: res.provider,
+        model: res.model,
       },
       null,
       2,

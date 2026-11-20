@@ -29,8 +29,14 @@ export interface IInvoiceCheckout extends Document {
   amountMinor: number;
   currency: string;
   invoiceNumber?: string;
-  payment?: { cfPaymentId: string; method: string; group?: string; bankReference?: string; message?: string; amountMinor: number; paidAt: Date };
+  /** `amountMinor` is what the payer paid; `discountMinor` what Cashfree offers took off (the invoice is still settled in full). */
+  payment?: {
+    cfPaymentId: string; method: string; group?: string; bankReference?: string; message?: string; amountMinor: number; paidAt: Date;
+    discountMinor?: number; offers?: { code?: string; title?: string; discountMinor: number }[]; surchargeMinor?: number;
+  };
+  /** PAID_MISMATCH: paid at Cashfree, but not for this checkout's amount — staff check it. */
   providerStatus?: string;
+  mismatchReason?: string;
   lastAttempt?: { status: string; message?: string; at?: Date };
   lastCheckedAt?: Date;
   lastCheckedBy?: 'tenant' | 'webhook' | 'staff' | 'system';
@@ -59,11 +65,15 @@ const invoiceCheckoutSchema = new Schema<IInvoiceCheckout>(
     currency: { type: String, default: 'INR' },
     invoiceNumber: { type: String },
     payment: {
-      type: { cfPaymentId: String, method: String, group: String, bankReference: String, message: String, amountMinor: Number, paidAt: Date },
+      type: {
+        cfPaymentId: String, method: String, group: String, bankReference: String, message: String, amountMinor: Number, paidAt: Date,
+        discountMinor: Number, offers: { type: [{ code: String, title: String, discountMinor: Number }], _id: false, default: undefined }, surchargeMinor: Number,
+      },
       _id: false,
       required: false,
     },
     providerStatus: { type: String },
+    mismatchReason: { type: String, maxlength: 300 },
     lastAttempt: { type: { status: String, message: String, at: Date }, _id: false, required: false },
     lastCheckedAt: { type: Date },
     lastCheckedBy: { type: String, enum: ['tenant', 'webhook', 'staff', 'system'] },

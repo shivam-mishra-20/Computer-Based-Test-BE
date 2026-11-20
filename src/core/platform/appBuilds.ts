@@ -166,6 +166,23 @@ export async function buildReadiness(
     );
   }
 
+  // The subscription too: an expired, suspended or cancelled plan is read-only
+  // everywhere else, and a new build (a cloud build is paid for) is a write.
+  // Platform-owned and pre-subscription organizations resolve writable.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { getEntitlement } = require('../entitlements/resolve');
+    const entitlement = await getEntitlement(orgId);
+    if (!entitlement.writable) {
+      problems.push(
+        `This organization's subscription is ${String(entitlement.status).replace(/_/g, ' ')}, so it is read-only. Renew or reactivate it before building.`,
+      );
+    }
+  } catch (error) {
+    // Same policy as the module gate: a billing-system fault is not a refusal.
+    console.error(`[app-build] subscription check failed for ${orgId}:`, (error as Error).message);
+  }
+
   // Before asking the validator, make the flag it reads true or false for the
   // right reason — see `syncAssetsReady`.
   await syncAssetsReady(orgId);

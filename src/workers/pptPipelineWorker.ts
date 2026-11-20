@@ -20,6 +20,7 @@ registerTenancy();
 
 import { connectDB } from '../config/db';
 import { closeRedis } from '../config/redis';
+import { closeBullmqQueues } from '../queues/pptPipelineQueue';
 import { startPptPipelineWorker, stopPptPipelineWorker } from './pptWorkerCore';
 
 async function main() {
@@ -33,6 +34,7 @@ async function main() {
   const shutdown = async (signal: string) => {
     console.log(`\n🛑 [pptPipelineWorker] ${signal} received. Shutting down gracefully...`);
     await stopPptPipelineWorker();
+    await closeBullmqQueues();
     await closeRedis();
     const mongoose = require('mongoose');
     await mongoose.connection.close();

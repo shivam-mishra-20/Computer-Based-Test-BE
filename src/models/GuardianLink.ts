@@ -43,6 +43,8 @@ export interface IGuardianLink extends Document {
   revokedAt?: Date;
   revokedBy?: string;
   revokedByKind?: 'org-admin' | 'platform';
+  /** The parent opted out of the weekly AI progress summary for this ward. */
+  summaryOptOut?: boolean;
 }
 
 const guardianLinkSchema = new Schema<IGuardianLink>(
@@ -59,6 +61,7 @@ const guardianLinkSchema = new Schema<IGuardianLink>(
     revokedAt: Date,
     revokedBy: String,
     revokedByKind: { type: String, enum: ['org-admin', 'platform'] },
+    summaryOptOut: { type: Boolean },
   },
   { timestamps: true },
 );

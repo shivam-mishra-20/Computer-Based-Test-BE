@@ -22,6 +22,8 @@ import { Types } from 'mongoose';
 import Lead, { type ILead, type LeadStatus } from '../../models/Lead';
 import AdmissionSeat from '../../models/AdmissionSeat';
 import User from '../../models/User';
+import Notification from '../../models/Notification';
+import ScholarshipAttempt from '../../models/ScholarshipAttempt';
 import { currentTenantOrgId, requireTenantScope } from '../../core/tenancy';
 import { deleteTenantFile, putTenantFile, signedUrlForTenantPath } from '../../core/storage/storageService';
 import { seatOf, withCapacity, type SeatResource } from '../../core/subscriptions/usage';
@@ -550,6 +552,57 @@ export async function recordEnrolment(
   await lead.save();
   await logAudit(actor.id, 'admissions.lead.enrol', String(lead._id), { account: account?.id || null });
   return { lead: staffLeadView(lead), account };
+}
+
+/**
+ * Permanently delete one family's admission record and what was stored for it:
+ * the lead itself (enquiry, application form, offer, payment record, notes,
+ * contact log), the uploaded documents in storage, the AGTS attempts taken on
+ * this number, and the staff alerts that named the student.
+ *
+ * Storage goes first. If any document cannot be removed, the record and
+ * everything else are kept and the caller is told so -- a retry then finds
+ * the record and tries again (files already gone are skipped), instead of
+ * leaving a family's files in the bucket with nothing pointing at them.
+ *
+ * Kept on purpose: a student login created at admission (a live account,
+ * removed from Manage Users if at all) and the audit trail (ids, not personal
+ * details -- it is what records that this deletion happened).
+ */
+export async function deleteLead(leadId: string, actor: Actor) {
+  const lead = await findScopedLead(leadId);
+  const paths = (lead.application?.documents || []).map((d) => d.storagePath).filter(Boolean);
+  const results = await Promise.allSettled(paths.map((path) => deleteTenantFile(path)));
+  const failed = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+  if (failed.length) {
+    console.error('[admissions] delete stopped, documents not removed:', failed.map((r) => (r.reason as Error)?.message).join('; '));
+    throw new AdmissionError(
+      502,
+      'DOCUMENTS_NOT_DELETED',
+      `${failed.length} uploaded document${failed.length === 1 ? '' : 's'} could not be removed from storage, so the application was not deleted. Please try again.`,
+    );
+  }
+
+  const [attempts, alerts] = await Promise.all([
+    ScholarshipAttempt.deleteMany({ ...requireTenantScope('admissions:delete-attempts'), leadId: lead._id }),
+    Notification.deleteMany({ ...requireTenantScope('admissions:delete-alerts'), 'data.type': 'admission_lead', 'data.leadId': String(lead._id) }),
+  ]);
+  await Lead.deleteOne({ ...requireTenantScope('admissions:delete'), _id: lead._id });
+
+  const studentAccountKept = Boolean(lead.enrolment?.studentUserId);
+  const summary = {
+    status: lead.status,
+    documents: paths.length,
+    attempts: attempts.deletedCount || 0,
+    alerts: alerts.deletedCount || 0,
+    studentAccountKept,
+  };
+  await logAudit(actor.id, 'admissions.lead.delete', String(lead._id), {
+    ...summary,
+    registrationId: lead.application?.registrationId || null,
+    studentUserId: studentAccountKept ? String(lead.enrolment.studentUserId) : null,
+  });
+  return { deleted: true, ...summary };
 }
 
 export async function documentUrl(leadId: string, documentId: string) {

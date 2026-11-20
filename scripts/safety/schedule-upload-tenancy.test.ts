@@ -694,6 +694,14 @@ async function main() {
       'utf8',
     );
     const extractBlock = routeSrc.slice(routeSrc.indexOf("'/extract-image',"));
+    // The handler body moved, unchanged, into scheduleExtractionService
+    // (2026-11-03) so the synchronous route and the background job share it.
+    // The organization/storage invariants are checked where that code lives.
+    const serviceSrc = readFileSync(
+      join(process.cwd(), 'src', 'services', 'schedule', 'scheduleExtractionService.ts'),
+      'utf8',
+    );
+    const handlerBlock = serviceSrc.slice(serviceSrc.indexOf('export async function extractScheduleFromImage'));
 
     check(
       'the upload parser is wrapped in preservingTenantContext',
@@ -701,8 +709,10 @@ async function main() {
         extractBlock,
       ),
     );
-    const resolveAt = extractBlock.indexOf('const orgId = currentOrgId();');
-    const putAt = extractBlock.indexOf('putTenantFile({');
+    // An explicit organization (a background job's, from its record) or the
+    // request's own — never a client-supplied value.
+    const resolveAt = handlerBlock.indexOf('const orgId = input.orgId !== undefined ? input.orgId : currentOrgId();');
+    const putAt = handlerBlock.indexOf('putTenantFile({');
     check('the handler resolves the organization itself', resolveAt > -1);
     check(
       'and resolves it BEFORE the storage write',
@@ -710,23 +720,23 @@ async function main() {
     );
     check(
       'the write is pinned to the organization resolved at the top of the handler',
-      /putTenantFile\(\{[\s\S]{0,400}?\borgId,/.test(extractBlock),
+      /putTenantFile\(\{[\s\S]{0,400}?\borgId,/.test(handlerBlock),
     );
     // The organization is optional, but the WRITE is not: `putTenantFile` must
     // sit inside `if (orgId)`, so "optional" can never quietly become an
     // unattributed upload.
     check(
       'the storage write is guarded by a present organization',
-      /if\s*\(orgId\)\s*\{[\s\S]{0,200}?putTenantFile\(\{/.test(extractBlock),
+      /if\s*\(orgId\)\s*\{[\s\S]{0,200}?putTenantFile\(\{/.test(handlerBlock),
     );
     check(
       'and the skipped case warns instead of failing',
-      /storageWarnings\.push\(/.test(extractBlock) &&
-        /warnings:\s*\[\s*\.\.\.storageWarnings/.test(extractBlock),
+      /storageWarnings\.push\(/.test(handlerBlock) &&
+        /warnings:\s*\[\s*\.\.\.storageWarnings/.test(handlerBlock),
     );
     check(
       'no TENANT_CONTEXT_REQUIRED hard-block remains',
-      !extractBlock.includes('TENANT_CONTEXT_REQUIRED'),
+      !extractBlock.includes('TENANT_CONTEXT_REQUIRED') && !handlerBlock.includes('TENANT_CONTEXT_REQUIRED'),
     );
     check(
       'authentication still runs ahead of the parser',

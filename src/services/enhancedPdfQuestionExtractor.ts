@@ -6,13 +6,13 @@
  * - ✅ Proper chapter/topic detection
  * - ✅ Figure extraction integrated
  * - ✅ Complete validation
- * - ✅ Local Ollama qwen3:8b AI (no cloud AI dependency)
+ * - ✅ AI gateway extraction (zero-cost allowlisted models)
  */
 
 import pdfParse from 'pdf-parse';
 import { Types } from 'mongoose';
 import crypto from 'crypto';
-import { extractQuestionsFromChunk, mapOllamaToExtracted } from './ollamaService';
+import { extractQuestionsFromChunk, mapChunkQuestionToExtracted } from './chunkQuestionExtractor';
 
 export interface ExtractedQuestion {
   text: string;
@@ -55,7 +55,8 @@ export class EnhancedPdfQuestionExtractor {
     class?: string;
     board?: string;
     chapter?: string;
-    provider?: 'nvidia' | 'ollama';
+    /** Legacy (nvidia|ollama); ignored — the AI gateway routes every call. */
+    provider?: string;
   };
 
   constructor(
@@ -240,13 +241,13 @@ export class EnhancedPdfQuestionExtractor {
 
   /**
    * Extract questions using chunked processing (concurrency=1, ~1200 char chunks).
-   * Uses local Ollama qwen3:8b - no cloud AI calls.
+   * Uses the AI gateway (fast task).
    */
   private async extractQuestionsChunked(
     text: string,
     structure: DocumentStructure
   ): Promise<ExtractedQuestion[]> {
-    console.log(`[Enhanced PDF] Extracting questions with ${this.options.provider === 'nvidia' ? 'NVIDIA (cloud)' : 'Ollama (local)'}...`);
+    console.log('[Enhanced PDF] Extracting questions through the AI gateway...');
 
     const allQuestions: ExtractedQuestion[] = [];
     const CHUNK_CHARS = 1200;
@@ -284,7 +285,7 @@ export class EnhancedPdfQuestionExtractor {
     for (const chunk of chunks) {
       console.log(`[Enhanced PDF] Chunk page ${chunk.startPage}, ${chunk.text.length} chars...`);
 
-      const ollamaQuestions = await extractQuestionsFromChunk(chunk.text, {
+      const chunkQuestions = await extractQuestionsFromChunk(chunk.text, {
         subject: structure.subject,
         chapter: chunk.chapter,
         class: structure.className,
@@ -293,10 +294,10 @@ export class EnhancedPdfQuestionExtractor {
         provider: this.options.provider,
       });
 
-      const mapped = ollamaQuestions.map((q, idx) =>
-        mapOllamaToExtracted(q, questionIndex + idx, chunk.startPage)
+      const mapped = chunkQuestions.map((q, idx) =>
+        mapChunkQuestionToExtracted(q, questionIndex + idx, chunk.startPage)
       );
-      questionIndex += ollamaQuestions.length;
+      questionIndex += chunkQuestions.length;
 
       // Convert to ExtractedQuestion shape
       const extracted: ExtractedQuestion[] = mapped.map(m => ({

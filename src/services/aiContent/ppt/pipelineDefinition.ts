@@ -233,7 +233,7 @@ export function buildPptGenerationPipeline(
         runsForModes: 'all',
         execute: async (ctx, priorOutputs) => {
           // RAG retrieval: per content slide, pull the most relevant chunks
-          // from the vector store (cosine top-K -> NVIDIA reranker) and MERGE
+          // from the vector store (BM25 top-K) and MERGE
           // their node ids into the brief's grounding. Additive only - the
           // blueprint's explicit assignments always stay; retrieval failure
           // degrades to them untouched.

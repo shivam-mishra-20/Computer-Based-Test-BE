@@ -17,8 +17,11 @@ import {
   updateAttemptBatchCtrl,
   getAttemptPublicResultLinkCtrl,
   getPublicResultByTokenCtrl,
+  getBankAvailabilityCtrl,
+  setTestQuestionSourceCtrl,
+  setTestVisibilityCtrl,
 } from '../../controllers/scholarshipController';
-import { authMiddleware } from '../../middlewares/authMiddleware';
+import { authMiddleware, optionalAuthMiddleware } from '../../middlewares/authMiddleware';
 import { requireStaffPermission } from '../../middlewares/requirePermission';
 import { agtsRegisterLimiter } from '../../middlewares/rateLimiter';
 
@@ -57,8 +60,13 @@ router.get('/results/:attemptId/public-link', ...candidates, getAttemptPublicRes
 
 // Test Management routes
 router.post('/tests', authMiddleware, requireStaffPermission('exams.create'), createTestCtrl);
-router.get('/tests', getTestsCtrl);
-router.get('/tests/:testId', getTestCtrl);
+// Declared before /tests/:testId so "bank-availability" is never read as a test id.
+router.get('/tests/bank-availability', authMiddleware, requireStaffPermission('exams.create'), getBankAvailabilityCtrl);
+router.patch('/tests/:testId/question-source', authMiddleware, requireStaffPermission('exams.create'), setTestQuestionSourceCtrl);
+router.patch('/tests/:testId/visibility', authMiddleware, requireStaffPermission('exams.create'), setTestVisibilityCtrl);
+// Public reads; a signed-in staff member (the test builder) also sees private papers.
+router.get('/tests', optionalAuthMiddleware, getTestsCtrl);
+router.get('/tests/:testId', optionalAuthMiddleware, getTestCtrl);
 router.delete('/tests/:testId', authMiddleware, requireStaffPermission('exams.delete'), deleteTestCtrl);
 router.get('/tests/:testId/share-link', authMiddleware, requireStaffPermission('exams.create'), getShareLinkCtrl);
 // The preview returns the answer key.

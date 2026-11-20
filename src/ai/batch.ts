@@ -1,12 +1,13 @@
 /**
  * Concurrency-limited batch runner with per-item retry. Used by batch
  * enhancement / classification / generation so a single failure never aborts
- * the whole job and throughput is bounded by NVIDIA_CONCURRENCY.
+ * the whole job and throughput is bounded by AI_BATCH_CONCURRENCY.
  */
 import { aiConfig } from './config';
+import { isPermanentProviderFailure } from './errors';
 
 export interface BatchOptions {
-  /** Max in-flight tasks. Defaults to NVIDIA_CONCURRENCY. */
+  /** Max in-flight tasks. Defaults to AI_BATCH_CONCURRENCY. */
   concurrency?: number;
   /** Retry attempts per item before recording a failure. Default 2. */
   retries?: number;
@@ -34,7 +35,7 @@ export async function runBatch<T, R>(
 ): Promise<BatchOutcome<R>> {
   const concurrency = Math.max(
     1,
-    options.concurrency ?? aiConfig.nvidia.concurrency,
+    options.concurrency ?? aiConfig.batchConcurrency,
   );
   const retries = Math.max(0, options.retries ?? 2);
   const backoffMs = options.backoffMs ?? 400;
@@ -56,6 +57,8 @@ export async function runBatch<T, R>(
           break;
         } catch (err) {
           lastErr = err instanceof Error ? err : new Error(String(err));
+          // A retired model or rejected key fails every item the same way.
+          if (isPermanentProviderFailure(err)) break;
           if (attempt < retries) await sleep(backoffMs * Math.pow(2, attempt));
         }
       }

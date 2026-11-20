@@ -3,7 +3,7 @@
  *
  *   1. PDFParser.parse()        — DETERMINISTIC split: one semantic block per
  *                                 question/example (pdfjs + structure analyzer).
- *   2. createEnhancer(provider) — per-question LLM ENHANCEMENT only (fix
+ *   2. createEnhancer()         — per-question LLM ENHANCEMENT only (fix
  *                                 formatting, normalize LaTeX, classify type,
  *                                 detect topic, estimate difficulty, strip noise).
  *                                 Runs PARALLEL + BATCHED with caching, fail-soft,
@@ -17,6 +17,27 @@ import type { ExtractedQuestion } from './enhancedPdfQuestionExtractor';
 import { makeBlockCache } from './importCache';
 import { extractTextFromImage } from './aiService';
 import { extractPdfTextWithOcrFallback } from './pdfOcrFallback';
+import { ai, pickModel } from '../ai';
+
+/**
+ * The enhancer's one model call, routed through the AI gateway (allowlist,
+ * shared rate limits, failover, usage metering). Throws AiError, whose
+ * permanent codes make the enhancer stop instead of retrying every block.
+ */
+async function gatewayComplete(prompt: string): Promise<string> {
+  const res = await ai.chat([{ role: 'user', content: prompt }], {
+    model: pickModel('fast'),
+    json: true,
+    temperature: 0,
+    maxTokens: 3072,
+    label: 'import-enhance',
+    feature: 'smart_import',
+  });
+  return res.text;
+}
+
+/** Block-cache namespace: bump when the model behind enhancement changes. */
+const ENHANCER_CACHE_NS = 'gateway-v1';
 
 // `eval('require')` forces a true runtime require so esbuild leaves it alone.
 // eslint-disable-next-line no-eval
@@ -116,7 +137,8 @@ function mergeMeta(userMeta: EnhancerMetadata, parsedMeta: any): EnhancerMetadat
 export async function runPdfEnhancerPipeline(
   filePath: string,
   userMeta: EnhancerMetadata,
-  provider?: 'nvidia' | 'ollama',
+  /** Legacy (nvidia|ollama); ignored — the AI gateway routes every call. */
+  provider?: string,
   opts: PipelineOptions = {}
 ): Promise<PipelineResult> {
   const PDFParser = loadScript('pdf-parser');
@@ -130,7 +152,7 @@ export async function runPdfEnhancerPipeline(
   // ── Scanned-PDF OCR fallback ────────────────────────────────────────────────
   // A scanned PDF carries no selectable text: the parser extracts almost nothing
   // and 0 questions come out. Detect that (empty / sparse) and OCR the pages with
-  // the SAME engine image uploads use (extractTextFromImage → NVIDIA Vision), then
+  // the SAME engine image uploads use (extractTextFromImage → gateway vision), then
   // run the recovered text through the existing text pipeline — exactly the image
   // path. Digital PDFs (enough text) skip this entirely and are unchanged.
   const OCR_MIN = Number(process.env.PDF_OCR_MIN_CHARS || 100);
@@ -147,8 +169,8 @@ export async function runPdfEnhancerPipeline(
         `[PDF OCR] Sparse PDF detected (avg ${Math.round(avgCharsPerPage)} chars/page over ${numPages} page(s), ${blocks.length} block(s)) — attempting OCR fallback`,
       );
       const fallback = await extractPdfTextWithOcrFallback(filePath, {
-        // Reuse the exact image-upload OCR engine (NVIDIA Vision / Tesseract).
-        ocr: (buf) => extractTextFromImage(buf, provider === 'nvidia'),
+        // Reuse the exact image-upload OCR engine (gateway vision / Tesseract).
+        ocr: (buf) => extractTextFromImage(buf, true),
       });
       if (fallback.usedOcr && fallback.combinedText.trim()) {
         console.log(
@@ -165,10 +187,10 @@ export async function runPdfEnhancerPipeline(
 
   if (blocks.length === 0) return buildResult(0, [], userMeta, mergedMeta, parsed.stats?.total || 1);
 
-  const enhancer = createEnhancer(provider === 'nvidia' ? 'nvidia' : 'ollama');
+  const enhancer = createEnhancer(undefined, { complete: gatewayComplete, label: 'ai-gateway' });
   const enhanced = await enhancer.enhanceQuestions(blocks, mergedMeta, {
     onProgress: opts.onProgress,
-    cache: makeBlockCache(provider || 'ollama'),
+    cache: makeBlockCache(ENHANCER_CACHE_NS),
     // Smart Import is teacher-reviewed: a low quality score flags the question
     // for review instead of silently dropping it from the teacher's own paper.
     gateMode: 'flag',
@@ -196,7 +218,8 @@ function splitIntoQuestionBlocks(text: string): string[] {
 export async function runTextEnhancerPipeline(
   text: string,
   userMeta: EnhancerMetadata,
-  provider?: 'nvidia' | 'ollama',
+  /** Legacy (nvidia|ollama); ignored. */
+  provider?: string,
   opts: PipelineOptions = {}
 ): Promise<PipelineResult> {
   const { createEnhancer } = loadScript('ai-enhancer');
@@ -209,10 +232,10 @@ export async function runTextEnhancerPipeline(
     // this source block (not the LLM's re-emission) — see stemFromSource.
     _verbatim: true,
   }));
-  const enhancer = createEnhancer(provider === 'nvidia' ? 'nvidia' : 'ollama');
+  const enhancer = createEnhancer(undefined, { complete: gatewayComplete, label: 'ai-gateway' });
   const enhanced = await enhancer.enhanceQuestions(blocks, mergedMeta, {
     onProgress: opts.onProgress,
-    cache: makeBlockCache(provider || 'ollama'),
+    cache: makeBlockCache(ENHANCER_CACHE_NS),
     // Teacher-reviewed import — flag low scorers, never silently drop them.
     gateMode: 'flag',
   });

@@ -68,12 +68,50 @@ auto-pay charges), or by staff pressing **Check**.
 1. Plan step (prices per month or year), then Features: the plan's features, which the applicant may switch off.
 2. Review & pay. The amount is the plan for one interval, plus any one-time setup fee, plus GST if the seller profile
    has a GSTIN and rate. **Pay and submit** opens Cashfree.
-3. **Paid** means Cashfree says so to our server, for exactly the order's amount and currency. The application is then
-   submitted and its plan locked.
+3. **Paid** means Cashfree says so to our server, and its successful payment pays the order in full (see
+   [Coupons and offers](#coupons-and-offers)). The application is then submitted and its plan locked.
 4. **Approval** creates the organization. The payment becomes its `Payment` and starts the subscription **active** for
    one interval from approval. Approving onto a different plan is refused until the payment is refunded.
 5. **Generate invoice** (after approval) issues an already-paid invoice for exactly what was charged. It needs the
    seller profile's legal name.
+
+## Coupons and offers
+
+Offers (coupons, discounts) set up in the Cashfree dashboard apply at Cashfree's checkout, not in our quote. The
+**sandbox has demo offers switched on**: for example `TC05EXCLMERCH` takes ₹50 off net banking. With an offer the
+customer pays less than the order, and Cashfree still marks the order PAID.
+
+`reconcileOrderPayment` (cashfree.ts) decides whether a payment pays the order. A successful payment pays it when:
+
+- the order is for exactly the expected amount and currency, and
+- what was paid, less any surcharge, plus the discounts Cashfree reports as claimed (`payment_offers`), equals the
+  order amount.
+
+Any shortfall Cashfree does not account for is not paid.
+
+What is recorded when an offer applied:
+
+- **The payment** (RegistrationPayment / InvoiceCheckout `payment.amountMinor`, and the `Payment` made at approval or
+  settlement): what was actually collected. `payment.discountMinor`, `payment.offers` and `Payment.gateway.discountMinor`
+  / `offerCodes` hold the offer.
+- **The plan or invoice**: paid in full. `settleInvoice` accepts the collected amount plus the offer's discount (the
+  discount is passed only by the gateway code, never from a request). The invoice keeps its total and lines; the
+  document adds *Offer discount at payment (code)* and *Paid* = what was collected. GST, if any, stays on the
+  invoice total. Treating the offer as a payment-side discount is the cautious reading; check it with your
+  accountant before you run offers on GST invoices.
+- **Refunds**: at most what was collected. Cashfree refuses more, and so do we before asking it.
+
+### Paid at Cashfree, but not for the order ("needs review")
+
+When Cashfree says PAID but the payment does not add up, the record keeps status `pending` with
+`providerStatus: PAID_MISMATCH` and a `mismatchReason` (for example "paid 949 for an order of 999").
+
+- **Applicant and institute:** the page shows "Payment received — being checked" and does not offer to pay again.
+  A new checkout for that application or invoice is refused with `PAYMENT_UNDER_REVIEW`.
+- **Console:** the payment is marked *Needs review*, with the reason. Look the order up in the Cashfree dashboard and
+  refund it there if it is not wanted.
+- Every later confirm, checkout or webhook asks Cashfree again. A record that now adds up becomes paid then, and the
+  application is submitted.
 
 ## Renewals
 
@@ -144,6 +182,7 @@ Use the sandbox pair with `CASHFREE_ENV=sandbox`; the pages show a **Test mode**
 
 - UPI `testsuccess@gocash` (success) and `testfailure@gocash` (failure).
 - Card `4576 2389 1277 1450`, expiry 03/2028, CVV 123, name "Test", OTP 111000.
+- Net banking may apply the sandbox's demo offer: you pay ₹50 less, and that is expected (see Coupons and offers).
 - Refund notes `SUCCESS` and `FAILED` simulate a refund's outcome.
 - For auto-pay, enable Subscriptions in the sandbox dashboard and set `CASHFREE_AUTOPAY=on`.
 

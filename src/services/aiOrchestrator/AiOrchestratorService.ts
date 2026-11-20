@@ -13,6 +13,7 @@
  * scratch.
  */
 import AiGeneration, { type AiPipelineStage } from '../../models/AiGeneration';
+import { isPermanentProviderFailure } from '../../ai/errors';
 import type { PipelineContext, PipelineDefinition, StageResult } from './interfaces';
 
 export interface StageProgressMeta {
@@ -172,6 +173,8 @@ export const AiOrchestratorService = {
           console.warn(
             `[pptPipeline][${ctx.generationId}] ✗ ${stageDef.name} attempt ${attempt + 1}/${maxRetries + 1} failed: ${describeError(err)}`,
           );
+          // A retired model or rejected key will fail the retry identically.
+          if (isPermanentProviderFailure(err)) break;
           if (attempt < maxRetries) {
             await sleep(500 * Math.pow(2, attempt));
           }

@@ -18,6 +18,12 @@ export interface IMessage {
   senderRole: 'student' | 'teacher' | 'admin';
   message: string;
   attachments?: IAttachment[];
+  /**
+   * Set when this message is a teacher-approved AI tutor reply: the hints in
+   * order, so a client can reveal them one at a time. `message` carries the
+   * same hints as plain text for clients that do not know this field.
+   */
+  aiAssisted?: { draftId: string; hints: string[]; approvedBy: mongoose.Types.ObjectId };
   createdAt: Date;
 }
 
@@ -65,6 +71,15 @@ const messageSchema = new Schema<IMessage>({
   senderRole: { type: String, enum: ['student', 'teacher', 'admin'], required: true },
   message: { type: String, required: true },
   attachments: [attachmentSchema],
+  aiAssisted: {
+    type: {
+      draftId: { type: String, required: true },
+      hints: [{ type: String }],
+      approvedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    },
+    required: false,
+    _id: false,
+  },
   createdAt: { type: Date, default: Date.now }
 }, { _id: true });
 

@@ -126,6 +126,8 @@ function main() {
     const frontDesk = SYSTEM_ROLE_TEMPLATES.find((t) => t.key === 'front_desk')!;
     check('front desk can mark attendance', frontDesk.permissions.includes('attendance.mark'));
     check('front desk CANNOT publish exams', !frontDesk.permissions.includes('exams.publish'));
+    check('front desk runs admissions but CANNOT delete them', frontDesk.permissions.includes('enquiries.manage') && !frontDesk.permissions.includes('enquiries.delete'));
+    check('a legacy admin may delete admissions', LEGACY_ROLE_PERMISSIONS.admin.includes('enquiries.delete'));
   }
 
   // ── THE ACCEPTANCE TEST: Org 002 custom roles ───────────────────────────

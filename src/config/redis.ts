@@ -29,17 +29,21 @@ export const redisPublisher = new Redis(REDIS_URL, {
   maxRetriesPerRequest: null,
   enableReadyCheck: false,
   retryStrategy: (times: number) => {
-    const delay = Math.min(times * 50, 2000);
-    console.log(`Redis reconnect attempt ${times}, delay: ${delay}ms`);
+    const delay = Math.min(30_000, 250 * 2 ** Math.min(times - 1, 7));
+    console.log(`[redis] pid=${process.pid} owner=socket-publisher retry=${times}, delay=${delay}ms`);
     return delay;
   },
   lazyConnect: false,
   reconnectOnError: (err) => {
+    if (/max number of clients reached/i.test(err.message)) {
+      console.error(`[redis] pid=${process.pid} owner=socket-publisher maxclients reached; reconnect disabled`);
+      return false;
+    }
     const targetError = 'READONLY';
     if (err.message.includes(targetError)) {
       return true; // Reconnect 
     }
-    return 1; // Always reconnect
+    return 1;
   }
 });
 
@@ -59,13 +63,13 @@ export const redisClient = redisPublisher.duplicate({
 });
 
 // Connection event handlers
-redisPublisher.on('connect', () => console.log('✅ Redis Publisher connected'));
+redisPublisher.on('connect', () => console.log(`✅ Redis Publisher connected (pid=${process.pid}, owner=socket-publisher)`));
 redisPublisher.on('error', (err) => console.error('❌ Redis Publisher error:', err));
 
-redisSubscriber.on('connect', () => console.log('✅ Redis Subscriber connected'));
+redisSubscriber.on('connect', () => console.log(`✅ Redis Subscriber connected (pid=${process.pid}, owner=socket-subscriber)`));
 redisSubscriber.on('error', (err) => console.error('❌ Redis Subscriber error:', err));
 
-redisClient.on('connect', () => console.log('✅ Redis Client connected'));
+redisClient.on('connect', () => console.log(`✅ Redis Client connected (pid=${process.pid}, owner=general-client)`));
 redisClient.on('error', (err) => console.error('❌ Redis Client error:', err));
 
 // Graceful shutdown

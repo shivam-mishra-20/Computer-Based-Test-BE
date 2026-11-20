@@ -17,7 +17,11 @@ import {
   updateScholarshipAttemptReview,
   getScholarshipResultPublicLink,
   getScholarshipPublicResultByToken,
+  getScholarshipBankAvailability,
+  setScholarshipTestQuestionSource,
+  setScholarshipTestVisibility,
 } from '../services/scholarshipService';
+import { staffHolds } from '../middlewares/requirePermission';
 import ScholarshipAttempt from '../models/ScholarshipAttempt';
 import { submitAttempt as submitAgtsAttempt } from '../services/agts/agtsService';
 
@@ -147,13 +151,48 @@ export async function createTestCtrl(req: Request, res: Response) {
     const test = await createScholarshipTest(testData);
     res.status(201).json(test);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to create test' });
+    const status = Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 500;
+    res.status(status).json({ error: err.message || 'Failed to create test', ...(err?.code ? { code: err.code } : {}) });
+  }
+}
+
+/** GET /tests/bank-availability?source=pipeline|legacy — per class and subject question counts. */
+export async function getBankAvailabilityCtrl(req: Request, res: Response) {
+  try {
+    res.json(await getScholarshipBankAvailability(req.query.source));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to read question bank availability' });
+  }
+}
+
+/** PATCH /tests/:testId/visibility { visibility } — public (listed) or private (link only). */
+export async function setTestVisibilityCtrl(req: Request, res: Response) {
+  try {
+    const test = await setScholarshipTestVisibility(req.params.testId, req.body?.visibility);
+    res.json(test);
+  } catch (err: any) {
+    const status = Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 500;
+    res.status(status).json({ error: err.message || 'Failed to update visibility', ...(err?.code ? { code: err.code } : {}) });
+  }
+}
+
+/** PATCH /tests/:testId/question-source { questionSource } — which bank new attempts draw from. */
+export async function setTestQuestionSourceCtrl(req: Request, res: Response) {
+  try {
+    const test = await setScholarshipTestQuestionSource(req.params.testId, req.body?.questionSource);
+    res.json(test);
+  } catch (err: any) {
+    const status = Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 500;
+    res.status(status).json({ error: err.message || 'Failed to update the question bank', ...(err?.code ? { code: err.code } : {}) });
   }
 }
 
 export async function getTestsCtrl(req: Request, res: Response) {
   try {
-    const tests = await getActiveScholarshipTests();
+    // Private papers are listed for the test builder (staff) only; this route
+    // is public, and a private paper's listing would reveal its link.
+    const includePrivate = Boolean((req as any).user) && (await staffHolds(req, 'exams.create'));
+    const tests = await getActiveScholarshipTests({ includePrivate });
     res.json(tests);
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to fetch tests' });
@@ -163,7 +202,8 @@ export async function getTestsCtrl(req: Request, res: Response) {
 export async function getTestCtrl(req: Request, res: Response) {
   try {
     const { testId } = req.params;
-    const test = await getScholarshipTestById(testId);
+    const includePrivate = Boolean((req as any).user) && (await staffHolds(req, 'exams.create'));
+    const test = await getScholarshipTestById(testId, { includePrivate });
 
     if (!test) {
       return res.status(404).json({ error: 'Test not found' });

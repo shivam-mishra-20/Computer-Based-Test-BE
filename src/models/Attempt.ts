@@ -1,5 +1,64 @@
 import mongoose, { Document, Schema, Types } from 'mongoose';
 
+/**
+ * Lifecycle of AI grading for one written answer. The AI's SUGGESTION lives
+ * here and only here: official marks are `scoreAwarded` / `manualScore`, and
+ * they are written only by a teacher's decision (or, for a blank answer, the
+ * deterministic zero). Unset official marks = pending, never zero.
+ *
+ *   not_required   blank answer: 0 without a model call
+ *   queued         waiting for the grading worker
+ *   processing     a model is grading it
+ *   pending_review suggestion ready; a teacher must approve, modify or reject
+ *   approved       a teacher confirmed marks (official marks written)
+ *   rejected       a teacher rejected the suggestion (marks come from the teacher)
+ *   failed         grading could not run (plan, policy, provider) — teacher marks it
+ */
+export type AiGradingStatus =
+  | 'not_required'
+  | 'queued'
+  | 'processing'
+  | 'pending_review'
+  | 'approved'
+  | 'rejected'
+  | 'failed';
+
+export interface IAiGradingEvent {
+  at: Date;
+  action: 'queued' | 'suggested' | 'approved' | 'modified' | 'rejected' | 'regrade_requested' | 'failed';
+  by?: Types.ObjectId;
+  marks?: number;
+  note?: string;
+}
+
+export interface IAiGrading {
+  status: AiGradingStatus;
+  /** Which grading request produced this (bumped by each re-grade). */
+  round?: number;
+  suggestedMarks?: number;
+  maximumMarks?: number;
+  reasoning?: string;
+  strengths?: string[];
+  missingConcepts?: string[];
+  /** Quotes from the student's answer the suggestion relied on. */
+  evidence?: string[];
+  confidence?: number;
+  provider?: string;
+  model?: string;
+  promptVersion?: string;
+  gradedAt?: Date;
+  /** User-safe reason when status is 'failed'. */
+  failureCode?: string;
+  failureMessage?: string;
+  reviewedBy?: Types.ObjectId;
+  reviewedAt?: Date;
+  finalMarks?: number | null;
+  teacherRemarks?: string;
+  /** Practice tests have no reviewing teacher: the suggestion is shown as an estimate. */
+  autoApplied?: boolean;
+  history?: IAiGradingEvent[];
+}
+
 export interface IAnswerItem {
   questionId: Types.ObjectId; // original question id
   chosenOptionId?: Types.ObjectId; // for MCQ/truefalse
@@ -23,6 +82,8 @@ export interface IAnswerItem {
   // stale/out-of-order queued write can never clobber a newer answer.
   clientSeq?: number;
   clientTs?: Date;
+  /** AI grading suggestion and its review state (written answers only). */
+  aiGrading?: IAiGrading;
 }
 
 export interface IActivityLog {
@@ -90,6 +151,48 @@ const answerSchema = new Schema<IAnswerItem>(
     manualScoreAt: { type: Date },
     clientSeq: { type: Number },
     clientTs: { type: Date },
+    aiGrading: {
+      type: new Schema<IAiGrading>(
+        {
+          status: {
+            type: String,
+            enum: ['not_required', 'queued', 'processing', 'pending_review', 'approved', 'rejected', 'failed'],
+            required: true,
+          },
+          round: { type: Number, default: 1 },
+          suggestedMarks: { type: Number },
+          maximumMarks: { type: Number },
+          reasoning: { type: String, maxlength: 4000 },
+          strengths: [{ type: String, maxlength: 500 }],
+          missingConcepts: [{ type: String, maxlength: 500 }],
+          evidence: [{ type: String, maxlength: 500 }],
+          confidence: { type: Number, min: 0, max: 1 },
+          provider: { type: String },
+          model: { type: String },
+          promptVersion: { type: String },
+          gradedAt: { type: Date },
+          failureCode: { type: String },
+          failureMessage: { type: String, maxlength: 500 },
+          reviewedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+          reviewedAt: { type: Date },
+          finalMarks: { type: Number },
+          teacherRemarks: { type: String, maxlength: 2000 },
+          autoApplied: { type: Boolean },
+          history: [
+            {
+              at: { type: Date, required: true },
+              action: { type: String, required: true },
+              by: { type: Schema.Types.ObjectId, ref: 'User' },
+              marks: { type: Number },
+              note: { type: String, maxlength: 500 },
+              _id: false,
+            },
+          ],
+        },
+        { _id: false, tenantScoped: false } as never,
+      ),
+      required: false,
+    },
   },
   { _id: false }
 );

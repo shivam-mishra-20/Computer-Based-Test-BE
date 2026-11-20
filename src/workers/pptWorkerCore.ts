@@ -12,8 +12,9 @@
  *
  * Running both at once is harmless (they share the queue; concurrency adds up).
  */
-import { Worker, type Job } from 'bullmq';
+import { UnrecoverableError, Worker, type Job } from 'bullmq';
 import { refundForSubject } from '../core/subscriptions/usage';
+import { isPermanentProviderFailure } from '../ai/errors';
 import { Emitter } from '@socket.io/redis-emitter';
 import { redisPublisher } from '../config/redis';
 import { bucket } from '../config/firebase';
@@ -384,7 +385,10 @@ async function processJobInContext(job: Job<PptPipelineJobData>): Promise<void> 
     // The worker's 'failed' event handler (startPptPipelineWorker) is the
     // authoritative final-failure marker, which also covers cases this
     // prediction can't see (UnrecoverableError, stall limits).
-    const willRetry = job.attemptsMade + 1 < (job.opts.attempts ?? 1);
+    // A retired model / rejected key fails every attempt the same way; the
+    // teacher should see why now, not after two backoffs of "Retrying…".
+    const permanent = isPermanentProviderFailure(err) || isPermanentProviderFailure(err?.cause);
+    const willRetry = !permanent && job.attemptsMade + 1 < (job.opts.attempts ?? 1);
     console.error(
       `[pptWorker] Job ${job.id} (generation ${generationId}) attempt ${job.attemptsMade + 1} failed${willRetry ? ' — will retry' : ''}:`,
       err,
@@ -406,6 +410,8 @@ async function processJobInContext(job: Job<PptPipelineJobData>): Promise<void> 
       emitProgress(ownerId, { generationId, status: 'failed', error: message });
       deleteStagedFile(stagedFileRef);
     }
+    // Permanent: stop BullMQ re-running a job already marked failed.
+    if (permanent) throw new UnrecoverableError(message);
     throw err; // let BullMQ apply its retry/backoff policy
   }
 }
@@ -439,24 +445,31 @@ export function startPptPipelineWorker(): Worker<PptPipelineJobData> {
     if (!job?.data?.generationId) return;
     const isFinal = job.attemptsMade >= (job.opts.attempts ?? 1);
     if (!isFinal) return;
-    AiGeneration.updateOne(
-      { _id: job.data.generationId, status: { $nin: ['completed', 'failed'] } },
-      { $set: { status: 'failed', error: err?.message || 'Generation failed' } },
-    )
-      .then((res) => {
-        // Refunded whether this handler or the processor marked it failed;
-        // a reservation is refunded at most once.
-        refundForSubject('AiGeneration', job.data.generationId, 'generation failed').catch(() => undefined);
-        if (res.modifiedCount > 0) {
-          emitProgress(job.data.ownerId, {
-            generationId: job.data.generationId,
-            status: 'failed',
-            error: err?.message || 'Generation failed',
-          });
-          deleteStagedFile(job.data.stagedFileRef);
-        }
-      })
-      .catch(() => {});
+    // An event handler runs outside processJob's tenant context. Under
+    // enforcement the update below threw TenantContextMissing, the catch
+    // swallowed it, and the stalled/crashed generation this handler exists
+    // for stayed 'processing' forever. Same context rule as processJob.
+    const markFailed = async () => {
+      const res = await AiGeneration.updateOne(
+        { _id: job.data.generationId, status: { $nin: ['completed', 'failed'] } },
+        { $set: { status: 'failed', error: err?.message || 'Generation failed' } },
+      );
+      // Refunded whether this handler or the processor marked it failed;
+      // a reservation is refunded at most once.
+      refundForSubject('AiGeneration', job.data.generationId, 'generation failed').catch(() => undefined);
+      if (res.modifiedCount > 0) {
+        emitProgress(job.data.ownerId, {
+          generationId: job.data.generationId,
+          status: 'failed',
+          error: err?.message || 'Generation failed',
+        });
+        deleteStagedFile(job.data.stagedFileRef);
+      }
+    };
+    const orgId = job.data.orgId;
+    (orgId ? runWithTenant({ orgId, userId: job.data.ownerId, source: 'job' }, markFailed) : markFailed()).catch(
+      (markErr) => console.error(`[pptWorker] could not mark generation ${job.data.generationId} failed:`, markErr?.message),
+    );
   });
 
   console.log(`✅ [pptWorker] Listening on "${PPT_PIPELINE_QUEUE_NAME}" (concurrency=${CONCURRENCY})`);

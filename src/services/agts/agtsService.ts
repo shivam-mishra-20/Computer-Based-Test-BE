@@ -25,10 +25,12 @@ import { getClassQuestionModel } from '../../models/ClassQuestion';
 import {
   ASSESSMENT_BOARD_PATTERN,
   attemptDeadline,
+  countPaperQuestions,
   createScholarshipAttempt,
   expandSubjectAliases,
   hasValidAttemptAccess,
   isPastDeadline,
+  isPrivateTest,
   loadAttemptPaper,
   normalizeSubjects,
   responsesOf,
@@ -52,6 +54,8 @@ import {
 } from './leadService';
 import { notifyAdmissionsStaff } from '../admissions/admissionAlerts';
 import { currentAdmissionSession } from '../admissions/admissionValidation';
+import { questionSourceOf, type QuestionSource } from '../questionBank/paperBank';
+import { findPipelineQuestionsByIds, isInlineImage } from '../questionBank/pipelineBank';
 
 export class AgtsError extends Error {
   constructor(
@@ -84,16 +88,27 @@ const notFound = () => new AgtsError(404, 'AGTS_ATTEMPT_NOT_FOUND', 'We could no
 const AVAILABILITY_TTL_MS = 5 * 60 * 1000;
 const bankCounts = new Map<string, { n: number; at: number }>();
 
-async function activeQuestions(classLevel: number, subject: string): Promise<number> {
-  const key = `${classLevel}|${subject}`;
+async function activeQuestions(classLevel: number, subject: string, source: QuestionSource = 'legacy'): Promise<number> {
+  // Main-database keys keep their original form; pipeline counts are cached apart.
+  const key = source === 'pipeline' ? `pipeline|${classLevel}|${subject}` : `${classLevel}|${subject}`;
   const hit = bankCounts.get(key);
   if (hit && Date.now() - hit.at < AVAILABILITY_TTL_MS) return hit.n;
-  const Model = getClassQuestionModel(`Class ${classLevel}`);
-  const n = await Model.countDocuments({
-    subject: { $in: expandSubjectAliases(subject) },
-    board: ASSESSMENT_BOARD_PATTERN,
-    isActive: true,
-  });
+  let n: number;
+  if (source === 'pipeline') {
+    // Same filter attempt creation draws with (single-correct MCQs of the subject pool).
+    // An unreachable bank counts as empty: the paper is hidden, never half-started.
+    n = await countPaperQuestions(classLevel, subject, 'pipeline').catch((err) => {
+      console.warn('[agts] pipeline bank count failed:', err?.message);
+      return 0;
+    });
+  } else {
+    const Model = getClassQuestionModel(`Class ${classLevel}`);
+    n = await Model.countDocuments({
+      subject: { $in: expandSubjectAliases(subject) },
+      board: ASSESSMENT_BOARD_PATTERN,
+      isActive: true,
+    });
+  }
   bankCounts.set(key, { n, at: Date.now() });
   return n;
 }
@@ -101,13 +116,14 @@ async function activeQuestions(classLevel: number, subject: string): Promise<num
 async function isAvailable(test: any): Promise<boolean> {
   const subjects = normalizeSubjects(test?.subjects || []);
   const perSubject = Number(test?.questionsPerSubject) || 15;
+  const source = questionSourceOf(test);
   const classes: number[] = (test?.eligibleClasses || []).filter((c: number) =>
     (AGTS_CLASS_LEVELS as readonly number[]).includes(Number(c)),
   );
   if (!subjects.length || !classes.length) return false;
   for (const c of classes) {
     for (const s of subjects) {
-      if ((await activeQuestions(c, s)) < perSubject) return false;
+      if ((await activeQuestions(c, s, source)) < perSubject) return false;
     }
   }
   return true;
@@ -121,6 +137,8 @@ function publicTestView(test: any) {
   const durationMins = Number(test?.durationMins) || 60;
   return {
     ref: test?.shareLink || String(test?._id || ''),
+    // Only ever true for someone who opened the paper's own link.
+    invited: isPrivateTest(test),
     name: agtsDisplayName({ testName: test?.testName, classes, questionCount, durationMins }),
     description: agtsPublicDescription(test?.description),
     classes,
@@ -132,15 +150,26 @@ function publicTestView(test: any) {
 
 async function findActiveTest(ref: string) {
   if (!ref) return null;
-  const test = Types.ObjectId.isValid(ref) && /^[a-f0-9]{24}$/i.test(ref)
+  const byId = Types.ObjectId.isValid(ref) && /^[a-f0-9]{24}$/i.test(ref);
+  const test = byId
     ? await ScholarshipTest.findById(ref).lean()
     : await ScholarshipTest.findOne({ shareLink: ref }).lean();
-  return test && (test as any).isActive ? test : null;
+  if (!test || !(test as any).isActive) return null;
+  // A private paper opens through its secret link only, never its database id.
+  if (byId && isPrivateTest(test)) return null;
+  return test;
 }
 
-/** Active papers the engine can actually assemble, oldest first (paper order). */
+/**
+ * PUBLIC papers the engine can actually assemble, oldest first (paper order).
+ * This is the AGAT page's list and the paper a family gets when it brings no
+ * link, so private papers never appear in it.
+ */
 async function availableTests() {
-  const tests = await ScholarshipTest.find({ isActive: true }).sort({ createdAt: 1 }).limit(100).lean();
+  const tests = await ScholarshipTest.find({ isActive: true, visibility: { $ne: 'private' } })
+    .sort({ createdAt: 1 })
+    .limit(100)
+    .lean();
   const out: any[] = [];
   for (const test of tests) {
     if (await isAvailable(test)) out.push(test);
@@ -271,7 +300,9 @@ export async function registerAndStart(input: RegistrationInput, now = new Date(
       input.phoneNormalized,
       input.classLevel,
       String(test._id),
-      { program: 'agts', leadId: lead._id as Types.ObjectId },
+      // `test` came from the family's link (testRef) or the public list, so a
+      // private paper here was reached through its link.
+      { program: 'agts', leadId: lead._id as Types.ObjectId, linkVerified: true },
     );
   } catch (err) {
     if (err instanceof AgtsError) throw err;
@@ -312,9 +343,12 @@ async function loadForKey(attemptId: string, key: string) {
   return attempt;
 }
 
+// An https URL, or an inline raster image (the pipeline bank stores diagrams
+// as base64 data URIs; SVG is not accepted).
 const safeUrl = (value: unknown) => {
   const url = String(value || '').trim();
-  return /^https:\/\/[^\s"'<>]+$/i.test(url) ? url : '';
+  if (/^https:\/\/[^\s"'<>]+$/i.test(url)) return url;
+  return isInlineImage(url) ? url : '';
 };
 
 export async function getPlayerView(attemptId: string, key: string) {
@@ -364,7 +398,10 @@ async function assertOptionOnQuestion(attempt: any, answer: AnswerInput) {
   }
   if (!answer.chosenOptionId) return;
   const Model = getClassQuestionModel(`Class ${attempt.classLevel}`);
-  const q: any = await Model.findById(answer.questionId).select('options._id').lean();
+  const q: any =
+    questionSourceOf(attempt) === 'pipeline'
+      ? (await findPipelineQuestionsByIds(attempt.classLevel, [answer.questionId], { select: 'options' }))[0]
+      : await Model.findById(answer.questionId).select('options._id').lean();
   const ids = new Set((q?.options || []).map((o: any) => String(o._id)));
   if (!ids.has(answer.chosenOptionId)) {
     throw new AgtsError(400, 'AGTS_OPTION_NOT_ON_QUESTION', 'That option does not belong to this question.');

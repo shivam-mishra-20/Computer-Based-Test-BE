@@ -23,6 +23,8 @@
  *   POST  /admin/leads/:leadId/waitlist
  *   POST  /admin/leads/:leadId/enrol
  *   GET   /admin/leads/:leadId/documents/:documentId  short-lived signed link
+ *   DELETE /admin/leads/:leadId                     the family's record, documents and AGTS attempts
+ *                                                   (also needs `enquiries.delete`)
  *   GET   /admin/seats?session=   PUT /admin/seats
  *   GET   /admin/funnel?session=
  *
@@ -36,7 +38,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import User from '../../models/User';
 import { authMiddleware } from '../../middlewares/authMiddleware';
-import { requireStaffPermission } from '../../middlewares/requirePermission';
+import { requireStaffPermission, staffHolds } from '../../middlewares/requirePermission';
 import { admissionApplicationLimiter, admissionLookupLimiter, publicFormLimiter } from '../../middlewares/rateLimiter';
 import { TenantContextMissing, requireTenantScope } from '../../core/tenancy';
 import { preservingTenantContextOn } from '../../core/tenancy/requestContext';
@@ -49,6 +51,7 @@ import {
   AdmissionError,
   addApplicationDocument,
   assignOwner,
+  deleteLead,
   documentUrl,
   funnel,
   getApplication,
@@ -217,7 +220,7 @@ const staff = [authMiddleware, requireStaffPermission('enquiries.manage'), noSto
 
 const sessionOf = (value: unknown) => (isValidSession(value) ? String(value) : currentAdmissionSession());
 
-router.get('/admin/meta', ...staff, async (_req, res) => {
+router.get('/admin/meta', ...staff, async (req, res) => {
   try {
     const people = await User.find({ ...requireTenantScope('admissions:staff'), role: { $nin: ['student', 'parent'] }, status: 'approved' })
       .select('name role')
@@ -228,6 +231,8 @@ router.get('/admin/meta', ...staff, async (_req, res) => {
       session: currentAdmissionSession(),
       seatHoldDays: seatHoldDays(),
       staff: people.map((p: any) => ({ id: String(p._id), name: p.name, role: p.role })),
+      // So the desk only offers Delete to staff the route below will accept.
+      canDelete: await staffHolds(req, 'enquiries.delete'),
     });
   } catch (err) {
     fail(res, err, 'Failed to load the admissions settings');
@@ -300,6 +305,14 @@ router.get('/admin/leads/:leadId/documents/:documentId', ...staff, async (req, r
     res.json(await documentUrl(req.params.leadId, String(req.params.documentId || '').slice(0, 24)));
   } catch (err) {
     fail(res, err, 'Failed to open the document');
+  }
+});
+
+router.delete('/admin/leads/:leadId', authMiddleware, requireStaffPermission('enquiries.manage', 'enquiries.delete'), noStore, async (req, res) => {
+  try {
+    res.json(await deleteLead(req.params.leadId, actorOf(req)));
+  } catch (err) {
+    fail(res, err, 'Failed to delete the application');
   }
 });
 

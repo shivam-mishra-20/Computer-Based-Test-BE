@@ -512,7 +512,12 @@ export async function approveRegistration(
         } as PlanOutcome,
       }
     : await planForApproval(registration, mapped.planPreference, input.subscription, base.subscription);
-  const subscription = paid ? undefined : input.subscription ?? plan.subscription ?? base.subscription;
+  // The application's own module list (base.subscription) is a grant only for
+  // an application with no plan at all — possible just with online payment off
+  // or nothing on sale. Once a plan is named, the plan decides (planForApproval).
+  const subscription = paid
+    ? undefined
+    : input.subscription ?? plan.subscription ?? (mapped.planPreference ? undefined : base.subscription);
 
   const onboarding = await onboardOrganization({
     organization: base.organization,
@@ -579,11 +584,15 @@ export async function approveRegistration(
  *   a subscription exists        nothing — a retry must never move an
  *                                organization back to the plan it asked for
  *                                after staff changed it
- *   self-serve plan on sale      a dated trial on that plan (with the modules
- *                                the application asked for as add-ons)
+ *   self-serve plan on sale      a dated trial on that plan — its own modules
+ *                                only; anything else the application asked for
+ *                                is listed for staff, never granted by itself
  *   custom pricing (Enterprise), not self-serve, or no longer on sale
  *                                no trial is started on it: terms are agreed
- *                                first, and staff set them in the console
+ *                                first, and staff set them in the console. The
+ *                                application's modules are NOT a fallback grant:
+ *                                Enterprise takes no payment, so they would be a
+ *                                free trial of anything, without limits.
  *
  * The trial itself is idempotent: onboarding checks for an existing
  * subscription and the orgId index is unique.
@@ -608,30 +617,40 @@ async function planForApproval(
   }
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { listPublicPlans } = require('../subscriptions/catalogue');
-  const offered = ((await listPublicPlans()) as { key: string; name: string; selfServe: boolean; customPricing: boolean }[])
+  const offered = ((await listPublicPlans()) as { key: string; name: string; selfServe: boolean; customPricing: boolean; modules?: { key: string }[] }[])
     .find((p) => p.key === preference);
   if (!offered) {
     return { outcome: { preference, applied: false, note: `"${preference}" is no longer offered; assign a plan in the console.` } };
   }
   if (offered.customPricing || !offered.selfServe) {
+    const asked = [...new Set(baseSubscription?.addOns ?? [])];
     return {
       outcome: {
         preference,
         applied: false,
-        note: `${offered.name} is agreed with the platform team, so no trial was started on it. Set its terms in the console.`,
+        note: `${offered.name} is agreed with the platform team, so no trial was started on it and only core modules are on. Set its terms in the console.${asked.length ? ` The application asked for: ${asked.join(', ')}.` : ''}`,
       },
     };
   }
-  // The modules the application asked for (known ones, mapped) stay add-ons.
-  const addOns = baseSubscription?.addOns ?? [];
+  // A trial of a plan is that plan. Modules the application asked for beyond
+  // it are a request: granting them would let a Starter trial carry
+  // Professional modules into a Starter-priced subscription. Staff add any
+  // that are agreed (and priced) in the console.
+  const extras = notInPlan(offered, baseSubscription?.addOns);
   return {
-    subscription: { planKey: offered.key, status: 'trialing', ...(addOns.length ? { addOns } : {}) },
+    subscription: { planKey: offered.key, status: 'trialing' },
     outcome: {
       preference,
       applied: true,
-      note: `${offered.name} trial started${addOns.length ? ', with the modules the application asked for as add-ons' : ''}.`,
+      note: `${offered.name} trial started.${extras.length ? ` Also asked for, not in the plan and not enabled: ${extras.join(', ')}. Add them in the console if agreed.` : ''}`,
     },
   };
+}
+
+/** Requested module keys the plan does not include. */
+function notInPlan(plan: { modules?: { key: string }[] | string[] }, requested: string[] | undefined): string[] {
+  const included = new Set((plan.modules ?? []).map((m) => (typeof m === 'string' ? m : m.key)));
+  return [...new Set(requested ?? [])].filter((key) => !included.has(key));
 }
 
 export interface PlanOutcome {

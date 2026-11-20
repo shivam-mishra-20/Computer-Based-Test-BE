@@ -90,7 +90,7 @@ async function detectImageMimeType(buffer: Buffer): Promise<string> {
  * and using Gemini Vision to identify relevant diagrams
  */
 export async function extractDiagramsFromPdf(_pdfBuffer: Buffer): Promise<ExtractedDiagram[]> {
-  // The NVIDIA vision model operates on images, not raw PDF bytes, so automatic
+  // Vision models operate on images, not raw PDF bytes, so automatic
   // PDF diagram extraction is not performed here. Diagrams from PDFs are attached
   // manually during review (consistent with the text-only extraction policy).
   // Per-image diagram analysis still works via extractDiagramsFromImage().

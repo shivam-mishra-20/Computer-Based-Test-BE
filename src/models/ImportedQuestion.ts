@@ -82,9 +82,9 @@ export interface IImportBatch extends Document {
   }>;
   
   // OCR and AI metadata
-  // 'nvidia-vision' is the current provider; legacy values kept so historical
+  // 'ai-vision' = the AI gateway's vision route (current); 'nvidia-vision' and the rest are kept so historical
   // records still validate.
-  ocrProvider: 'pdf-parse' | 'nvidia-vision' | 'tesseract' | 'google-vision' | 'groq' | 'gemini';
+  ocrProvider: 'pdf-parse' | 'ai-vision' | 'nvidia-vision' | 'tesseract' | 'google-vision' | 'groq' | 'gemini'; // nvidia-vision: historical rows only
   processingModel: string;
   totalProcessingTime?: number; // milliseconds
 
@@ -101,11 +101,17 @@ export interface IImportBatch extends Document {
   // Background-job progress (ai-generate): current step, the page being read,
   // and a liveness beat so a job that died with its process is reported as
   // interrupted instead of "processing" forever.
-  stage?: 'queued' | 'reading' | 'ocr' | 'generating' | 'completed' | 'failed';
+  stage?: 'queued' | 'reading' | 'ocr' | 'generating' | 'completed' | 'failed' | 'deferred' | 'retrying';
   currentPage?: number;
   heartbeatAt?: Date;
   errorCode?: string;
   errorMessage?: string;
+  // Persistent execution (services/aiJobs/documentImportJobs): the BullMQ job
+  // that runs this upload, and where the upload is staged until it does. A
+  // record with a queueJobId is alive while its queue entry is — liveness is
+  // the queue's, not a heartbeat's.
+  queueJobId?: string;
+  stagedInput?: { storagePath: string; backend: 'storage' | 'disk' };
   // ai-generate: the request's form fields and the generator's metadata,
   // returned with the questions exactly as the synchronous endpoint does.
   generationOptions?: Record<string, unknown>;
@@ -215,19 +221,24 @@ const importBatchSchema = new Schema<IImportBatch>(
       timestamp: { type: Date, default: Date.now }
     }],
     
-  ocrProvider: { type: String, enum: ['pdf-parse', 'nvidia-vision', 'tesseract', 'google-vision', 'groq', 'gemini'], default: 'pdf-parse' },
-    processingModel: { type: String, default: 'nvidia-llama-3.3-nemotron-super-49b' },
+  ocrProvider: { type: String, enum: ['pdf-parse', 'ai-vision', 'nvidia-vision', 'tesseract', 'google-vision', 'groq', 'gemini'], default: 'pdf-parse' },
+    processingModel: { type: String, default: 'ai-gateway' },
     totalProcessingTime: { type: Number },
 
     previewData: { type: Buffer, select: false },
     previewExpiresAt: { type: Date },
 
     kind: { type: String, enum: ['smart-import', 'ai-generate'] },
-    stage: { type: String, enum: ['queued', 'reading', 'ocr', 'generating', 'completed', 'failed'] },
+    stage: { type: String, enum: ['queued', 'reading', 'ocr', 'generating', 'completed', 'failed', 'deferred', 'retrying'] },
     currentPage: { type: Number },
     heartbeatAt: { type: Date },
     errorCode: { type: String },
     errorMessage: { type: String },
+    queueJobId: { type: String },
+    stagedInput: {
+      storagePath: { type: String },
+      backend: { type: String, enum: ['storage', 'disk'] },
+    },
     generationOptions: { type: Schema.Types.Mixed },
     generationMetadata: { type: Schema.Types.Mixed },
 

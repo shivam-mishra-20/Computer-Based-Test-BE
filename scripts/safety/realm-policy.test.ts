@@ -143,7 +143,15 @@ async function main() {
   check('primary / not primary is passed', env.REALM_INSTANCE_PRIMARY === 'true' &&
     platformRuntimeEnv(configured, { primary: false, gatewayKey: 'k' }).REALM_INSTANCE_PRIMARY === 'false');
   const redis = platformRedisNames(configured);
+  check(
+    'the embedded platform runtime is API-only',
+    env.WORKER_ROLE === 'api' &&
+      env.AI_WORKERS_EMBEDDED === 'false' &&
+      env.PPT_WORKER_EMBEDDED === 'false' &&
+      env.APP_BUILD_WORKER_EMBEDDED === 'false',
+  );
   check('its AI jobs have their own queue', env.AI_QUEUE_NAME === 'ai-ppt-pipeline-platform' && redis.aiQueue === env.AI_QUEUE_NAME);
+  check('its AI queues have their own namespace', env.AI_QUEUE_NAMESPACE === 'platform');
   check('its sockets have their own Redis channel', env.SOCKET_ADAPTER_KEY === 'socket.io-platform');
   check('its cache and rate-limit keys have their own namespace', env.REDIS_KEY_NAMESPACE === 'platform:');
   check('mobile builds keep the queue they were queued under', env.APP_BUILD_QUEUE_NAME === 'app-builds');
@@ -151,12 +159,6 @@ async function main() {
     "the existing system's cron is not repeated there by default",
     env.ENABLE_CRON === 'false' &&
       platformRuntimeEnv({ ...configured, PLATFORM_ENABLE_CRON: 'true' }, { primary: true, gatewayKey: 'k' }).ENABLE_CRON === 'true',
-  );
-  check(
-    'its AI worker follows PLATFORM_PPT_WORKER_EMBEDDED, else PPT_WORKER_EMBEDDED',
-    env.PPT_WORKER_EMBEDDED === 'true' &&
-      platformRuntimeEnv({ ...configured, PLATFORM_PPT_WORKER_EMBEDDED: 'false' }, { primary: true, gatewayKey: 'k' })
-        .PPT_WORKER_EMBEDDED === 'false',
   );
   check(
     'PLATFORM_CORS_ORIGIN, when set, replaces CORS_ORIGIN there only',

@@ -58,6 +58,9 @@ export async function reconcileInterruptedImports(
     $and: [
       filter,
       { kind: { $ne: 'ai-generate' } },
+      // Queue-backed imports wait in BullMQ without beating; the AI job
+      // recovery sweep reconciles them against the queue instead.
+      { queueJobId: { $exists: false } },
       { status: { $in: ['processing', 'uploading'] } },
       { $or: [{ heartbeatAt: { $lt: cutoff } }, { heartbeatAt: { $exists: false }, updatedAt: { $lt: cutoff } }] },
     ],

@@ -7,6 +7,7 @@ import mongoose from 'mongoose';
 import AutomationStatusModel, { IAutomationStatus } from '../models/AutomationStatus';
 import { ChildProcess } from 'child_process';
 import { staffHolds } from '../middlewares/requirePermission';
+import { runnerRouteEnv, PROVIDER_SECRET_ENV } from '../ai';
 
 // Track the current running process
 let currentProcess: ChildProcess | null = null;
@@ -425,7 +426,9 @@ export const updateProcessingRecord = async (req: Request, res: Response) => {
  */
 export const triggerProcessing = async (req: Request, res: Response) => {
   try {
-    const { folder = 'class_12', selectedFiles, aiProvider = 'ollama', nvidiaModel } = req.body;
+    // `aiProvider` / `nvidiaModel` from older dashboards are accepted and
+    // ignored: the AI gateway picks the approved route.
+    const { folder = 'class_12', selectedFiles } = req.body;
 
     const normalizedSelectedFiles = Array.isArray(selectedFiles)
       ? Array.from(
@@ -486,6 +489,16 @@ export const triggerProcessing = async (req: Request, res: Response) => {
       }
     }
 
+    // One approved, zero-cost route for the child process — resolved before
+    // the run is marked as started, so "no AI configured" is an honest 503.
+    const aiRoute = runnerRouteEnv('fast');
+    if (!aiRoute) {
+      return res.status(503).json({
+        success: false,
+        message: 'No approved AI provider is configured for automation. Check the AI provider settings.',
+      });
+    }
+
     // Update status to running
     automationStatus.currentlyRunning = true;
     await automationStatus.save();
@@ -507,32 +520,24 @@ export const triggerProcessing = async (req: Request, res: Response) => {
     if (normalizedSelectedFiles.length > 0) {
       pushLog(`Selected files: ${normalizedSelectedFiles.join(', ')}`);
     }
-    // 'gemini' kept as a legacy alias so old dashboard configs route to NVIDIA.
-    const useNvidia = aiProvider === 'nvidia' || aiProvider === 'gemini';
-    if (useNvidia) {
-      const resolvedModel = nvidiaModel || process.env.NVIDIA_MODEL_PRIMARY || 'nvidia/llama-3.3-nemotron-super-49b-v1.5';
-      pushLog(`AI: NVIDIA ${resolvedModel} (cloud · JSON mode · 1200-char chunks)`);
-    } else {
-      pushLog(`AI: Ollama ${process.env.OLLAMA_MODEL || 'qwen3:8b'} (local · JSON mode · 1200-char chunks)`);
-    }
+    pushLog(`AI: ${aiRoute.AI_RUNNER_MODEL} via the AI gateway allowlist (JSON mode · 1200-char chunks)`);
+
+    // The child inherits the server environment MINUS every provider key and
+    // AI routing variable; it gets exactly one approved route (AI_RUNNER_*).
+    const inheritedEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !PROVIDER_SECRET_ENV.test(name)),
+    );
 
     // Spawn the automation runner script with piped stdio for real-time log capture
     const child = spawn('node', [scriptPath], {
       env: {
-        ...process.env,
+        ...inheritedEnv,
         TARGET_FOLDER: folder,
         SELECTED_FILES: JSON.stringify(normalizedSelectedFiles),
         EPUB_BASE_PATH: process.cwd(),
         BACKEND_API_KEY: token,
         BACKEND_API_URL: process.env.BACKEND_URL || 'http://localhost:5000',
-        OLLAMA_HOST: process.env.OLLAMA_HOST || 'http://localhost:11434',
-        OLLAMA_MODEL: process.env.OLLAMA_MODEL || 'qwen3:8b',
-        AI_PROVIDER: useNvidia ? 'nvidia' : 'ollama',
-        NVIDIA_API_KEY: process.env.NVIDIA_API_KEY || '',
-        NVIDIA_BASE_URL: process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1',
-        NVIDIA_MODEL_PRIMARY: nvidiaModel || process.env.NVIDIA_MODEL_PRIMARY || 'nvidia/llama-3.3-nemotron-super-49b-v1.5',
-        NVIDIA_REASONING: process.env.NVIDIA_REASONING || 'off',
-        NVIDIA_MAX_TOKENS: process.env.NVIDIA_MAX_TOKENS || '4096',
+        ...aiRoute,
       },
       detached: false,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -573,7 +578,13 @@ export const triggerProcessing = async (req: Request, res: Response) => {
       message: 'Processing started',
       folder,
       selectedFiles: normalizedSelectedFiles,
-      scriptPath 
+      scriptPath,
+      // The route the gateway chose for this run (never a key), so the
+      // dashboard shows what is actually used instead of a provider picker.
+      ai: {
+        provider: /groq/i.test(aiRoute.AI_RUNNER_BASE_URL) ? 'groq' : /openrouter/i.test(aiRoute.AI_RUNNER_BASE_URL) ? 'openrouter' : 'gateway',
+        model: aiRoute.AI_RUNNER_MODEL,
+      },
     });
 
     // Note: Actual processing should be done asynchronously

@@ -20,7 +20,7 @@
  *
  * OCR ROUTING (automatic — the user never picks an OCR engine):
  *   native PDF page (real text layer)  → direct text extraction (free, exact)
- *   scanned PDF page / uploaded image  → NVIDIA OCR chain (services/ocr)
+ *   scanned PDF page / uploaded image  → gateway vision OCR (services/ocr)
  *   OCR chain fully unavailable        → vision-model verbatim transcription
  *                                        as the absolute last resort
  * A page that still can't be read yields a warning, never a hard failure.
@@ -28,7 +28,7 @@
 import AdmZip from 'adm-zip';
 import { parseStringPromise } from 'xml2js';
 import { ai, pickModel, runBatch } from '../../../ai';
-import { ocrImage } from '../../ocr/nvidiaOcr';
+import { ocrImage } from '../../ocr/visionOcr';
 import { emptyMetrics } from '../../aiOrchestrator/interfaces';
 import type {
   DocumentProcessor,
@@ -81,7 +81,7 @@ async function ocrScannedPages(
   let ocrApplied = 0;
   let ocrDone = 0;
   progress?.(`Reading scanned page 1 of ${capped.length}…`, 0, capped.length);
-  const ocrConcurrency = Math.max(1, Number(process.env.OCR_CONCURRENCY || 4));
+  const ocrConcurrency = Math.max(1, Number(process.env.OCR_CONCURRENCY || 2));
   const { results } = await runBatch(
     capped,
     async (page) => {
@@ -106,7 +106,7 @@ async function ocrScannedPages(
   const chainDead = ocrApplied === 0 && stillBlank.length > 0;
   if (chainDead && stillBlank.length) {
     warnings.push(
-      `NVIDIA OCR services were unavailable — fell back to vision-model transcription for ${stillBlank.length} page(s).`,
+      `Page OCR returned nothing — retried with a second vision transcription for ${stillBlank.length} page(s).`,
     );
     const { results: visionResults } = await runBatch(stillBlank, async (page) => {
       const res = await ai.vision(

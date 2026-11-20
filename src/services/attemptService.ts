@@ -6,7 +6,8 @@ import Attempt, { IAnswerItem } from '../models/Attempt';
 import ExamEvaluation from '../models/ExamEvaluation';
 import { computeMaxScoreForExam, sanitizeQuestion, shuffleArray } from '../utils/exam';
 import { getDeadline, getStartWindowState, getSubmitUnlockAt, isPastDeadline } from '../utils/examTiming';
-import { gradeSubjectiveAnswerGroq } from './aiService';
+import { assertNoPendingAiReview } from './grading/pendingReview';
+import { prepareWrittenAnswers } from './grading/prepare';
 import { tenantScope } from '../core/tenancy';
 import { findExamQuestions } from '../utils/questionSource';
 import { subjectLabel, subjectsForExams } from './examSubjects';
@@ -481,7 +482,7 @@ export async function getAttemptViewForTeacher(attemptId: string) {
     }
     questionDict[qid] = base;
   }
-  return { attempt, exam: { _id: exam._id, title: exam.title, totalDurationMins: exam.totalDurationMins }, sections, questions: questionDict };
+  return { attempt, exam: { _id: exam._id, title: exam.title, totalDurationMins: exam.totalDurationMins, classLevel: exam.classLevel }, sections, questions: questionDict };
 }
 
 // Merge one answer into an attempt's answers array, non-destructively (only
@@ -603,6 +604,18 @@ export function isSubjectiveType(t?: string): boolean {
   return SUBJECTIVE_TYPES.has(normalizeQuestionType(t));
 }
 
+const NUMERIC_RANGE = /^(?:any\s+value\s+(?:from|between)\s+)?(-?\d+(?:\.\d+)?)\s*(?:to|and|–|—)\s*(-?\d+(?:\.\d+)?)$/i;
+
+/** `{min,max}` for a numerical key written as a range, else null (a plain number is not a range). */
+export function numericRangeKey(expected: string): { min: number; max: number } | null {
+  const m = String(expected || '').trim().match(NUMERIC_RANGE);
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return { min: Math.min(a, b), max: Math.max(a, b) };
+}
+
 export function gradeObjective(q: IQuestion, ans: IAnswerItem): { isCorrect: boolean; score: number } | null {
   const type = normalizeQuestionType(q.type);
   const correctOptions = (q.options || []).filter((o) => o.isCorrect);
@@ -655,6 +668,15 @@ export function gradeObjective(q: IQuestion, ans: IAnswerItem): { isCorrect: boo
   if (INTEGER_TYPES.has(type)) {
     const expected = (q.correctAnswerText ?? '').toString().trim();
     const got = (ans.textAnswer ?? '').toString().trim();
+    // Numerical keys given as an accepted range ("Any value from 2.4 to 2.6",
+    // "690 to 710" — JEE numericals) accept any answer inside the range. Such
+    // a key is not a number, so before this every answer to it was wrong.
+    const range = numericRangeKey(expected);
+    if (range && got !== '' && !Number.isNaN(Number(got))) {
+      const value = Number(got);
+      const isCorrect = value >= range.min && value <= range.max;
+      return { isCorrect, score: isCorrect ? 1 : 0 };
+    }
     if (expected === '' || got === '' || Number.isNaN(Number(expected)) || Number.isNaN(Number(got))) {
       return { isCorrect: false, score: 0 };
     }
@@ -807,28 +829,14 @@ export async function submitAttempt(attemptId: string, userId: string, auto = fa
         ans.scoreAwarded = markingScheme.incorrect;
       }
       total += ans.scoreAwarded;
-    } else if (isSubjectiveType(q.type)) {
-      // subjective: use AI grading (Groq)
-      try {
-        const r = await gradeSubjectiveAnswerGroq({
-          questionText: q.text,
-          studentAnswer: ans.textAnswer || '',
-          rubric: q.correctAnswerText || undefined,
-        });
-        ans.rubricScore = r.rubricScore;
-        ans.aiFeedback = r.feedback;
-        // Map rubricScore (0..1) to marking scheme
-        const score = typeof r.rubricScore === 'number' ? r.rubricScore * markingScheme.correct : 0;
-        ans.scoreAwarded = Number(score.toFixed(2));
-        total += ans.scoreAwarded;
-      } catch (e) {
-        // If AI grading fails, record zero but continue
-        ans.rubricScore = 0;
-        ans.aiFeedback = 'AI grading unavailable';
-        ans.scoreAwarded = 0;
-      }
     }
   }
+
+  // Written answers are graded in the BACKGROUND (services/grading). Here they
+  // are only marked: blank → 0, everything else 'queued' with official marks
+  // UNSET. The submission never waits for, or fails because of, an AI model.
+  // (Blank answers score 0 and queued ones nothing yet, so the total is unchanged.)
+  const writtenQueued = prepareWrittenAnswers(attempt.answers, (qid) => qmap.get(qid)?.type);
   attempt.totalScore = total;
   attempt.submittedAt = new Date();
   attempt.status = auto ? 'auto-submitted' : 'submitted';
@@ -870,12 +878,22 @@ export async function submitAttempt(attemptId: string, userId: string, auto = fa
   }
   
   await attempt.save();
+
+  if (writtenQueued > 0) {
+    // After the save, outside the response's critical path. Never throws:
+    // a refusal (plan, policy, quota) is written onto the answers for the
+    // teacher instead.
+    const attemptId = String(attempt._id);
+    void import('./grading/aiGradingService')
+      .then((m) => m.enqueueAttemptGrading(attemptId))
+      .catch((err) => console.error(`[attempt] could not queue grading for ${attemptId}:`, (err as Error)?.message));
+  }
   return attempt;
 }
 
 // Result data on an attempt and on each of its answers.
 const ATTEMPT_RESULT_FIELDS = ['totalScore', 'maxScore', 'rawTotalScore', 'rawMaxScore', 'percentage', 'rankInTest', 'percentile'] as const;
-const ANSWER_RESULT_FIELDS = ['isCorrect', 'scoreAwarded', 'rubricScore', 'aiFeedback', 'manualScore', 'manualScoreBy', 'manualScoreAt'] as const;
+const ANSWER_RESULT_FIELDS = ['isCorrect', 'scoreAwarded', 'rubricScore', 'aiFeedback', 'manualScore', 'manualScoreBy', 'manualScoreAt', 'aiGrading'] as const;
 
 /**
  * An attempt as its STUDENT may see it. Until the result is published, every
@@ -888,7 +906,19 @@ const ANSWER_RESULT_FIELDS = ['isCorrect', 'scoreAwarded', 'rubricScore', 'aiFee
 export function studentAttemptView(attempt: any): any {
   if (!attempt) return attempt;
   const plain = typeof attempt.toObject === 'function' ? attempt.toObject() : { ...attempt };
-  if (plain.resultPublished) return plain;
+  if (plain.resultPublished) {
+    // Published: marks and the teacher-approved feedback (aiFeedback) are the
+    // student's; the AI's internal suggestion record (confidence, model,
+    // rejected suggestions, reviewer) is not.
+    if (Array.isArray(plain.answers)) {
+      plain.answers = plain.answers.map((answer: any) => {
+        const { aiGrading, ...rest } = answer || {};
+        if (aiGrading?.autoApplied) rest.aiEstimated = true;
+        return rest;
+      });
+    }
+    return plain;
+  }
   for (const field of ATTEMPT_RESULT_FIELDS) {
     if (field in plain) plain[field] = null;
   }
@@ -903,6 +933,8 @@ export function studentAttemptView(attempt: any): any {
 }
 
 export async function publishResult(attemptId: string, publish = true) {
+  // AI-suggested marks a teacher has not confirmed are never published.
+  if (publish) await assertNoPendingAiReview({ attemptId });
   const attempt = await Attempt.findByIdAndUpdate(
     attemptId,
     { resultPublished: publish, status: 'graded' },

@@ -1,6 +1,6 @@
 import { Types } from 'mongoose';
 import sharp from 'sharp';
-import { ai, fixLatexBackslashes } from '../ai';
+import { ai, fixLatexBackslashes, pickModel } from '../ai';
 import { extractPdfTextWithOcrFallback } from './pdfOcrFallback';
 
 /** Verbatim OCR prompt shared by image/page extraction. */
@@ -129,7 +129,7 @@ export interface AIGenerationResult {
     totalGenerated: number;
     sourceType: 'text' | 'pdf' | 'image';
     extractedTextLength?: number;
-    ocrProvider?: 'nvidia-vision';
+    ocrProvider?: 'ai-vision';
     processingTimeMs: number;
   };
 }
@@ -139,14 +139,15 @@ export interface AIGenerationResult {
  */
 export async function extractTextFromImage(buffer: Buffer): Promise<string> {
   try {
-    console.log('[AI Generation] Extracting text from image using NVIDIA vision OCR...');
+    console.log('[AI Generation] Extracting text from image using gateway vision OCR...');
     const mimeType = await detectImageMime(buffer);
     const extractedText = await ai.visionText(OCR_PROMPT, [{ data: buffer, mimeType }], {
+      model: pickModel('vision'),
       label: 'ocr-image',
       maxTokens: 8192,
     });
 
-    console.log(`[AI Generation] NVIDIA vision extracted ${extractedText.length} characters`);
+    console.log(`[AI Generation] gateway vision extracted ${extractedText.length} characters`);
     // NO reply at all is the service failing (an idle-timeout ends the stream
     // with zero chunks and still returns ""), not a blank page — a blank page
     // gets the [NO_TEXT] answer the prompt asks for. Reporting it as "no
@@ -185,7 +186,7 @@ export async function extractTextFromPDF(buffer: Buffer, progress?: GenerationPr
   }
 
   // Scanned (image-only) PDF: render the sparse pages and read them with the
-  // same NVIDIA vision OCR image uploads use — the pipeline Smart Import
+  // same gateway vision OCR image uploads use — the pipeline Smart Import
   // already relies on (services/pdfOcrFallback). Capped, because only the
   // first 50,000 characters reach the prompt anyway.
   console.log('[AI Generation] Text layer is sparse — running OCR on the PDF pages...');
@@ -558,7 +559,7 @@ export async function generateQuestionsFromPDF(
     metadata: {
       ...result.metadata,
       sourceType: 'pdf',
-      ocrProvider: 'nvidia-vision',
+      ocrProvider: 'ai-vision',
     },
   };
 }
@@ -586,7 +587,7 @@ export async function generateQuestionsFromImage(
     metadata: {
       ...result.metadata,
       sourceType: 'image',
-      ocrProvider: 'nvidia-vision',
+      ocrProvider: 'ai-vision',
     },
   };
 }

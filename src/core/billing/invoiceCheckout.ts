@@ -19,8 +19,8 @@
 import mongoose from 'mongoose';
 import { withoutTenantScope } from '../tenancy/context';
 import { BillingError, getBillingProfile, issueInvoice, settleInvoice } from './invoices';
-import { cashfreeConfig, cashfreePhone, checkPaidOrder, createOrder, methodOfPaymentGroup, terminateOrder, CashfreeError } from './cashfree';
-import { newOrderId, paymentsMode, returnUrlFor } from './registrationPayments';
+import { cashfreeConfig, cashfreePhone, checkPaidOrder, createOrder, offerLabelOf, paidPaymentRecord, terminateOrder, CashfreeError } from './cashfree';
+import { gatewayOf, newOrderId, paymentsMode, returnUrlFor } from './registrationPayments';
 import type { Actor } from '../subscriptions/service';
 
 type Doc = Record<string, any>;
@@ -43,7 +43,14 @@ const models = () => ({
 const ORDER_LIFETIME_MS = 60 * 60 * 1000;
 const REUSE_MARGIN_MS = 15 * 60 * 1000;
 const PROVIDER_ACTOR: Actor = { kind: 'system', id: 'provider:cashfree' };
-const minorOf = (rupees: unknown) => Math.round(Number(rupees) * 100);
+
+/** Paid at Cashfree, but not for this checkout's amount: never settled, and never paid twice. */
+const underReview = (record: Doc | null | undefined) => Boolean(record && record.status === 'pending' && record.providerStatus === 'PAID_MISMATCH');
+const REVIEW_MESSAGE =
+  'We received a payment for this invoice that our team needs to check before it counts. Please do not pay again — we will be in touch.';
+
+/** What the payer actually paid (the invoice balance less any Cashfree offer). */
+const collectedOf = (record: Doc) => Number(record.payment?.amountMinor ?? record.amountMinor ?? 0);
 
 export function checkoutView(record: Doc | null) {
   if (!record) return null;
@@ -51,8 +58,12 @@ export function checkoutView(record: Doc | null) {
     orderId: record.orderId as string,
     invoiceId: String(record.invoiceId),
     invoiceNumber: record.invoiceNumber ?? null,
-    status: record.status as string,
+    /** pending | paid | failed | expired | superseded, or `review` (paid at Cashfree, not for this amount). */
+    status: (underReview(record) ? 'review' : record.status) as string,
     amountMinor: record.amountMinor as number,
+    paidMinor: record.status === 'paid' ? collectedOf(record) : null,
+    discountMinor: Number(record.payment?.discountMinor ?? 0),
+    offer: offerLabelOf(record.payment?.offers) ?? null,
     paidAt: record.paidAt ?? null,
     settled: Boolean(record.settledAt),
     reference: record.payment?.cfPaymentId ?? null,
@@ -128,6 +139,8 @@ export async function startInvoiceCheckout(
   for (const p of open) {
     const synced = await syncInvoiceCheckout(p, 'tenant').catch(() => ({ record: p }));
     if (synced.record.status === 'paid') return { alreadyPaid: true as const, checkout: checkoutView(synced.record) };
+    // Money already taken on this order, just not for this amount: no second charge.
+    if (underReview(synced.record)) throw new BillingError(409, 'PAYMENT_UNDER_REVIEW', REVIEW_MESSAGE);
     const reusable = synced.record.status === 'pending' && p.amountMinor === balance && p.environment === config.environment &&
       p.paymentSessionId && p.expiresAt && new Date(p.expiresAt).getTime() - now.getTime() > REUSE_MARGIN_MS;
     if (reusable) return { alreadyPaid: false as const, orderId: p.orderId as string, paymentSessionId: p.paymentSessionId as string, environment: config.environment, checkout: checkoutView(synced.record) };
@@ -191,19 +204,12 @@ export async function syncInvoiceCheckout(record: Doc, by: 'tenant' | 'webhook' 
   const now = new Date();
   const base = { lastCheckedAt: now, lastCheckedBy: by };
   if (check.state === 'paid') {
-    const p = check.payment;
     const saved = await unscoped('paid', () =>
       InvoiceCheckout.findOneAndUpdate(
         { _id: record._id, status: { $ne: 'paid' } },
         {
-          $set: {
-            ...base, status: 'paid', providerStatus: 'PAID', paidAt: check.paidAt,
-            payment: {
-              cfPaymentId: String(p.cf_payment_id), method: methodOfPaymentGroup(p.payment_group), group: p.payment_group ?? undefined,
-              bankReference: p.bank_reference ?? undefined, message: p.payment_message ?? undefined, amountMinor: minorOf(p.payment_amount), paidAt: check.paidAt,
-            },
-          },
-          $unset: { lastAttempt: 1 },
+          $set: { ...base, status: 'paid', providerStatus: 'PAID', paidAt: check.paidAt, payment: paidPaymentRecord(check) },
+          $unset: { lastAttempt: 1, mismatchReason: 1 },
         },
         { new: true },
       ).lean(),
@@ -213,6 +219,7 @@ export async function syncInvoiceCheckout(record: Doc, by: 'tenant' | 'webhook' 
     return { record: await unscoped('reload', () => InvoiceCheckout.findById(record._id).lean()) };
   }
   const set: Doc = { ...base, providerStatus: check.state === 'mismatch' ? 'PAID_MISMATCH' : check.order.order_status };
+  if (check.state === 'mismatch') set.mismatchReason = check.reason.slice(0, 300);
   if (check.state === 'pending' && check.attempt) {
     set.lastAttempt = {
       status: String(check.attempt.payment_status),
@@ -221,7 +228,7 @@ export async function syncInvoiceCheckout(record: Doc, by: 'tenant' | 'webhook' 
     };
   }
   if (check.state === 'closed' && record.status === 'pending') set.status = 'expired';
-  if (check.state === 'mismatch') console.error(`[invoice-checkout] order ${record.orderId} is PAID at Cashfree but does not match.`);
+  if (check.state === 'mismatch') console.error(`[invoice-checkout] order ${record.orderId} is PAID at Cashfree but does not match: ${check.reason}.`);
   const saved = await unscoped('sync', () => InvoiceCheckout.findOneAndUpdate({ _id: record._id, status: { $ne: 'paid' } }, { $set: set }, { new: true }).lean());
   return { record: saved ?? record };
 }
@@ -230,20 +237,24 @@ export async function syncInvoiceCheckout(record: Doc, by: 'tenant' | 'webhook' 
 async function settleCheckout(record: Doc) {
   const { InvoiceCheckout, Payment } = models();
   try {
+    // The payment is what arrived; a Cashfree offer's discount makes up the rest.
+    const discountMinor = Number(record.payment?.discountMinor ?? 0);
+    const offer = offerLabelOf(record.payment?.offers);
     const result = await settleInvoice(
       String(record.invoiceId),
       {
-        amount: record.amountMinor / 100,
+        amount: collectedOf(record) / 100,
         method: record.payment?.method ?? 'other',
         reference: String(record.payment?.cfPaymentId ?? record.orderId),
         receivedAt: record.payment?.paidAt ?? record.paidAt,
-        notes: `Paid online (Cashfree order ${record.orderId}).`,
+        notes: `Paid online (Cashfree order ${record.orderId})${discountMinor > 0 ? `; ₹${(discountMinor / 100).toFixed(2)} off with offer ${offer ?? ''}`.trimEnd() : ''}.`,
       },
       PROVIDER_ACTOR,
       'cashfree',
+      { discountMinor, label: offer },
     );
     if (result.payment?._id) {
-      await unscoped('gateway', () => Payment.updateOne({ _id: result.payment._id }, { $set: { gateway: { kind: 'order', orderId: record.orderId } } }));
+      await unscoped('gateway', () => Payment.updateOne({ _id: result.payment._id }, { $set: { gateway: gatewayOf(record.orderId, record.payment) } }));
     }
     await unscoped('settled', () =>
       InvoiceCheckout.updateOne({ _id: record._id }, { $set: { settledAt: new Date(), paymentId: result.payment?._id }, $unset: { settleError: 1 } }),
@@ -264,7 +275,7 @@ async function refundDuplicate(record: Doc, why: string) {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { raiseRefundRequest } = require('./refundRequests');
   await raiseRefundRequest(
-    { duplicate: { orgId: String(record.orgId), invoiceId: String(record.invoiceId), amountMinor: record.amountMinor, gateway: { kind: 'order', orderId: record.orderId, cfPaymentId: record.payment?.cfPaymentId }, reason: why } },
+    { duplicate: { orgId: String(record.orgId), invoiceId: String(record.invoiceId), amountMinor: collectedOf(record), gateway: { kind: 'order', orderId: record.orderId, cfPaymentId: record.payment?.cfPaymentId }, reason: why } },
     { reason: `Duplicate payment: ${why}` },
     { kind: 'system', id: 'billing:duplicate' },
     { approveAs: { kind: 'system', id: 'billing:duplicate' }, approveNote: 'Refunded automatically: the invoice was already settled.' },
@@ -304,5 +315,13 @@ export async function listInvoiceCheckouts(query: { orgId?: string; status?: str
   const rows: Doc[] = await unscoped('list', () => InvoiceCheckout.find(filter).sort({ createdAt: -1 }).limit(Math.min(query.limit ?? 200, 500)).lean());
   const orgs: Doc[] = await unscoped('list-orgs', () => Org.find({ _id: { $in: rows.map((r) => r.orgId) } }).select('name slug').lean());
   const byId = new Map(orgs.map((o) => [String(o._id), o]));
-  return rows.map((r) => ({ ...checkoutView(r), id: String(r._id), orgId: String(r.orgId), organization: byId.get(String(r.orgId)) ?? null, environment: r.environment, createdAt: r.createdAt }));
+  return rows.map((r) => ({
+    ...checkoutView(r),
+    id: String(r._id),
+    orgId: String(r.orgId),
+    organization: byId.get(String(r.orgId)) ?? null,
+    environment: r.environment,
+    createdAt: r.createdAt,
+    mismatchReason: r.mismatchReason ?? null,
+  }));
 }

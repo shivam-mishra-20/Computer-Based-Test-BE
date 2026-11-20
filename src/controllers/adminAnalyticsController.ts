@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { Types } from 'mongoose';
 import Attempt from '../models/Attempt';
 import Exam from '../models/Exam';
-import Question from '../models/Question';
+import { findExamQuestions } from '../utils/questionSource';
 import TestResult, { IStudentResult } from '../models/TestResult';
 import User from '../models/User';
 
@@ -145,17 +145,30 @@ export const getStudentReport = async (req: Request, res: Response) => {
       // not appear in or skew a student's performance/analytics.
       const attempts = rawAttempts.filter((a: any) => a.examId);
 
-      // Resolve subjects/topics for every answered question in one round-trip.
-      const questionIds = new Set<string>();
-      attempts.forEach((a: any) => (a.answers || []).forEach((ans: any) => questionIds.add(String(ans.questionId))));
-      const questions = await Question.find({ _id: { $in: Array.from(questionIds) } })
-        .select('tags.subject tags.topic')
-        .lean();
+      // Resolve subjects/topics for every answered question — one read per
+      // exam class, through the same loader exams use (class bank, general
+      // bank, question pipeline bank). Reading only the general `Question`
+      // collection found nothing for class-bank questions (where institute
+      // exams keep them), so every answer was bucketed as "General".
+      const idsByClass = new Map<string, Set<string>>();
+      attempts.forEach((a: any) => {
+        const classLevel = String(a.examId?.classLevel || '');
+        const set = idsByClass.get(classLevel) || new Set<string>();
+        (a.answers || []).forEach((ans: any) => set.add(String(ans.questionId)));
+        idsByClass.set(classLevel, set);
+      });
+      const questions = (
+        await Promise.all(
+          [...idsByClass].map(([classLevel, ids]) =>
+            findExamQuestions(classLevel || null, [...ids], { select: 'tags.subject tags.topic subject topic', lean: true }),
+          ),
+        )
+      ).flat();
       const qSubject = new Map<string, string>();
       const qTopic = new Map<string, string>();
       questions.forEach((q: any) => {
-        qSubject.set(String(q._id), q.tags?.subject || 'General');
-        qTopic.set(String(q._id), q.tags?.topic || 'General');
+        qSubject.set(String(q._id), q.subject || q.tags?.subject || 'General');
+        qTopic.set(String(q._id), q.topic || q.tags?.topic || 'General');
       });
 
       for (const a of attempts as any[]) {

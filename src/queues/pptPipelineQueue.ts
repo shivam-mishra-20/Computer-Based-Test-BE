@@ -27,6 +27,11 @@ const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 export const bullmqConnection = new IORedis(REDIS_URL, {
   maxRetriesPerRequest: null,
   enableReadyCheck: false,
+  retryStrategy: (times: number) => {
+    const delay = Math.min(30_000, 250 * 2 ** Math.min(times - 1, 7));
+    console.warn(`[redis] pid=${process.pid} owner=bullmq retry=${times} delay=${delay}ms`);
+    return delay;
+  },
 });
 
 /**
@@ -87,6 +92,14 @@ export const pptPipelineQueue = new Queue<PptPipelineJobData>(PPT_PIPELINE_QUEUE
     removeOnFail: { age: 30 * 24 * 60 * 60 },
   },
 });
+
+export async function closeBullmqQueues(): Promise<void> {
+  // appBuildQueue shares this connection but is loaded lazily to avoid a
+  // module cycle during queue construction.
+  const { appBuildQueue } = require('./appBuildQueue') as typeof import('./appBuildQueue');
+  await Promise.all([pptPipelineQueue.close(), appBuildQueue.close()]);
+  await bullmqConnection.quit();
+}
 
 export async function enqueuePptPipelineJob(data: PptPipelineJobData): Promise<string> {
   // Stamped here, while the enqueuing request's context is still open. By the

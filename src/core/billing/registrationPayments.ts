@@ -53,7 +53,8 @@ import {
   cashfreePhone,
   checkPaidOrder,
   createOrder,
-  methodOfPaymentGroup,
+  offerLabelOf,
+  paidPaymentRecord,
   terminateOrder,
 } from './cashfree';
 
@@ -248,8 +249,6 @@ export function isEffective(record: Doc): boolean {
 
 // ── Reads ──────────────────────────────────────────────────────────────────
 
-const minorOf = (rupees: unknown) => Math.round(Number(rupees) * 100);
-
 /** The applicant's quotable reference — the same rule as everywhere (registrations.publicReference). */
 function publicReference(registration: Doc): string {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -298,11 +297,27 @@ export async function paymentRequirement(registration: Doc): Promise<PaymentRequ
 }
 
 /** What the applicant's own page shows about a payment. Never the session id of a paid order, never staff fields. */
+/**
+ * Paid at Cashfree, but not in a way that pays this order (checkPaidOrder:
+ * `mismatch`). Never treated as paid — and never offered a second payment:
+ * staff look at it (the console shows why) and refund or settle it.
+ */
+export const underReview = (record: Doc | null | undefined): boolean =>
+  Boolean(record && record.status === 'pending' && record.providerStatus === 'PAID_MISMATCH');
+
+/** What the payer actually paid on a paid record: the order total, less any Cashfree offer. The most a refund can be. */
+export const collectedMinorOf = (record: Doc): number => Number(record.payment?.amountMinor ?? record.totalMinor ?? 0);
+
 export function applicantView(record: Doc | null) {
   if (!record) return null;
   return {
     orderId: record.orderId as string,
-    status: record.status as string,
+    /** pending | paid | failed | expired | superseded, or `review` (see underReview). */
+    status: (underReview(record) ? 'review' : record.status) as string,
+    /** Paid records: what was actually paid — `totalMinor` less `discountMinor`. */
+    paidMinor: record.status === 'paid' ? collectedMinorOf(record) : null,
+    discountMinor: Number(record.payment?.discountMinor ?? 0),
+    offer: offerLabelOf(record.payment?.offers) ?? null,
     planKey: record.planKey as string,
     planName: record.planName as string,
     billingInterval: record.billingInterval as string,
@@ -340,16 +355,30 @@ export async function applicantPaymentState(registration: Doc) {
       quoteProblem = { code: error.code, message: error.message, ...(error.details.field ? { field: String(error.details.field) } : {}) };
     }
   }
+  const review = paid ? null : await paymentUnderReview(registration._id);
   return {
     mode: requirement.mode,
     environment: config.environment,
     required: requirement.required && !paid,
-    reason: paid ? 'paid' : requirement.reason,
-    message: paid ? 'Payment received.' : requirement.message,
+    reason: paid ? 'paid' : review ? 'review' : requirement.reason,
+    message: paid ? 'Payment received.' : review ? REVIEW_MESSAGE : requirement.message,
     quote,
     quoteProblem,
     paid: applicantView(paid),
+    /** A payment Cashfree took that does not pay the order: the page must not offer to pay again. */
+    review: applicantView(review),
   };
+}
+
+const REVIEW_MESSAGE =
+  'We received a payment for this application, but it needs a quick check by our team before the application can be submitted. Please do not pay again — we will contact you by email.';
+
+/** The newest order of this application that is under review, if any. */
+export async function paymentUnderReview(registrationId: unknown): Promise<Doc | null> {
+  const { RegistrationPayment } = models();
+  return unscoped('review', () =>
+    RegistrationPayment.findOne({ registrationId, status: 'pending', providerStatus: 'PAID_MISMATCH' }).sort({ createdAt: -1 }).lean(),
+  );
 }
 
 // ── Talking to Cashfree ────────────────────────────────────────────────────
@@ -378,32 +407,21 @@ export async function syncOrder(record: Doc, by: 'applicant' | 'webhook' | 'staf
 
   if (check.state === 'mismatch') {
     // Money may have moved, but not the money this order asked for. Kept
-    // visible for staff rather than called paid or quietly dropped.
-    console.error(`[registration-payment] order ${record.orderId} is PAID at Cashfree but does not match (amount/currency/payment).`);
-    const saved = await unscoped('mismatch', () => RegistrationPayment.findOneAndUpdate({ _id: record._id }, { $set: checked }, { new: true }).lean());
+    // visible for staff rather than called paid or quietly dropped — and the
+    // applicant is told not to pay again (applicantView: `review`).
+    console.error(`[registration-payment] order ${record.orderId} is PAID at Cashfree but does not match: ${check.reason}.`);
+    const saved = await unscoped('mismatch', () =>
+      RegistrationPayment.findOneAndUpdate({ _id: record._id }, { $set: { ...checked, mismatchReason: check.reason.slice(0, 300) } }, { new: true }).lean(),
+    );
     return { record: saved ?? record, newlyPaid: false };
   }
   if (check.state === 'paid') {
-    const success = check.payment;
     const saved = await unscoped('paid', () =>
       RegistrationPayment.findOneAndUpdate(
         { _id: record._id, status: { $ne: 'paid' } },
         {
-          $set: {
-            ...checked,
-            status: 'paid',
-            paidAt: check.paidAt,
-            payment: {
-              cfPaymentId: String(success.cf_payment_id),
-              method: methodOfPaymentGroup(success.payment_group),
-              group: success.payment_group ?? undefined,
-              bankReference: success.bank_reference ?? undefined,
-              message: success.payment_message ?? undefined,
-              amountMinor: minorOf(success.payment_amount),
-              paidAt: check.paidAt,
-            },
-          },
-          $unset: { lastAttempt: 1 },
+          $set: { ...checked, status: 'paid', paidAt: check.paidAt, payment: paidPaymentRecord(check) },
+          $unset: { lastAttempt: 1, mismatchReason: 1 },
         },
         { new: true },
       ).lean(),
@@ -505,10 +523,15 @@ export async function startCheckout(registration: Doc, opts: CheckoutOptions = {
         return { alreadyPaid: true as const, payment: applicantView(synced), submission: await afterPaid(synced) };
       }
     } catch (error) {
-      // Cashfree unreachable for an old order: leave it pending, start a new one.
+      // Cashfree unreachable for an old order: leave it pending, start a new one
+      // — unless it is one Cashfree already took money on.
       console.error(`[registration-payment] could not check order ${open.orderId}:`, (error as Error).message);
+      if (underReview(open)) throw new BillingError(409, 'PAYMENT_UNDER_REVIEW', REVIEW_MESSAGE, { payment: applicantView(open) });
       continue;
     }
+    // Money was taken on this order, just not in a way that pays it. A second
+    // payment would only be a second charge.
+    if (underReview(synced)) throw new BillingError(409, 'PAYMENT_UNDER_REVIEW', REVIEW_MESSAGE, { payment: applicantView(synced) });
     const sameTerms =
       synced.status === 'pending' &&
       synced.environment === config.environment &&
@@ -703,6 +726,17 @@ async function billingFromApplication(orgId: string, registration: Doc) {
   if (Object.keys(missing).length) await updateOrgBilling(orgId, missing);
 }
 
+/** `Payment.gateway` for money taken on a Cashfree order: where a refund goes, and any offer applied. */
+export function gatewayOf(orderId: string, payment: Doc | null | undefined) {
+  const discountMinor = Number(payment?.discountMinor ?? 0);
+  const codes = ((payment?.offers ?? []) as Doc[]).map((o) => o.code || o.title).filter(Boolean).map(String);
+  return {
+    kind: 'order' as const,
+    orderId,
+    ...(discountMinor > 0 ? { discountMinor, ...(codes.length ? { offerCodes: codes } : {}) } : {}),
+  };
+}
+
 /**
  * Carry the paid checkout over to the organization approval just created:
  * record it as the organization's Payment (provider cashfree, reference =
@@ -722,16 +756,20 @@ export async function applyRegistrationPayment(record: Doc, orgId: string, regis
     await billingFromApplication(orgId, registration).catch((error) =>
       console.error('[registration-payment] billing details not copied:', (error as Error).message),
     );
+    // The Payment is the money that arrived: with a Cashfree offer, less than
+    // the order. The offer is kept beside it (gateway.discountMinor).
+    const offer = offerLabelOf(record.payment?.offers);
+    const discountMinor = Number(record.payment?.discountMinor ?? 0);
     const result = await recordManualPayment(
       orgId,
       {
-        amount: record.totalMinor / 100,
+        amount: collectedMinorOf(record) / 100,
         currency: record.currency || 'INR',
         method: record.payment?.method ?? 'other',
         reference: String(record.payment?.cfPaymentId ?? record.orderId),
         receivedAt: record.payment?.paidAt ?? record.paidAt,
         billingInterval: record.billingInterval,
-        notes: `Paid online with the application (Cashfree order ${record.orderId}).`,
+        notes: `Paid online with the application (Cashfree order ${record.orderId})${discountMinor > 0 ? `; ₹${(discountMinor / 100).toFixed(2)} off with offer ${offer ?? ''}`.trimEnd() : ''}.`,
       },
       actor,
       { provider: 'cashfree', plan: { planKey: record.planKey, planVersion: record.planVersion } },
@@ -760,7 +798,7 @@ export async function applyRegistrationPayment(record: Doc, orgId: string, regis
     // Where Cashfree holds this money — what a later refund is sent against.
     if (result.payment?._id) {
       await unscoped('payment-gateway', () =>
-        models().Payment.updateOne({ _id: result.payment._id }, { $set: { gateway: { kind: 'order', orderId: record.orderId } } }),
+        models().Payment.updateOne({ _id: result.payment._id }, { $set: { gateway: gatewayOf(record.orderId, record.payment) } }),
       );
     }
     const until = result.subscription?.periodEnd ?? result.payment?.periodEnd;
@@ -778,13 +816,16 @@ export async function applyRegistrationPayment(record: Doc, orgId: string, regis
 // ── The console's side ─────────────────────────────────────────────────────
 
 /** Everything staff see about one payment — never the checkout session id. */
-export function staffView(record: Doc): Doc & { id: string; effective: boolean; refundable: boolean; invoiceable: boolean } {
+export function staffView(record: Doc): Doc & { id: string; effective: boolean; refundable: boolean; invoiceable: boolean; needsReview: boolean } {
   const { paymentSessionId: _session, ...rest } = record;
   void _session;
   return {
     ...rest,
     id: String(record._id),
     effective: isEffective(record),
+    /** Paid at Cashfree but not for this order: check it in the Cashfree dashboard (`mismatchReason`). */
+    needsReview: underReview(record),
+    collectedMinor: record.status === 'paid' ? collectedMinorOf(record) : null,
     // Before approval: refunded in full. After: as the organization's payment, by the policy.
     refundable: record.status === 'paid' && (!record.refund || record.refund.status === 'failed'),
     invoiceable: Boolean(record.appliedAt && record.paymentId && !record.invoiceId),
@@ -792,7 +833,7 @@ export function staffView(record: Doc): Doc & { id: string; effective: boolean; 
 }
 
 export type PaymentSummary = {
-  state: 'paid' | 'applied' | 'refund_pending' | 'refunded' | 'pending' | 'failed' | 'none';
+  state: 'paid' | 'applied' | 'refund_pending' | 'refunded' | 'review' | 'pending' | 'failed' | 'none';
   totalMinor?: number;
   planName?: string;
   billingInterval?: string;
@@ -817,6 +858,8 @@ export function summarize(records: Doc[]): PaymentSummary {
   if (effective) return pick(effective, effective.appliedAt ? 'applied' : 'paid');
   const refunded = records.find((r) => r.status === 'paid' && r.refund);
   if (refunded) return pick(refunded, refunded.refund.status === 'success' ? 'refunded' : 'refund_pending');
+  const review = records.find(underReview);
+  if (review) return pick(review, 'review');
   const pending = records.find((r) => r.status === 'pending');
   if (pending) return pick(pending, 'pending');
   return pick(records[0], 'failed');
@@ -992,6 +1035,9 @@ export async function invoiceRegistrationPayment(id: string, actor: Actor) {
         paidAt: record.payment?.paidAt ?? record.paidAt ?? now,
         registrationId: registration ? String(registration._id) : undefined,
         notes: `Paid online with the application — Cashfree payment ${record.payment?.cfPaymentId ?? '—'}, order ${record.orderId}.`,
+        ...(Number(record.payment?.discountMinor ?? 0) > 0
+          ? { offerDiscount: { amountMinor: Number(record.payment.discountMinor), label: offerLabelOf(record.payment.offers) } }
+          : {}),
       },
       actor,
     );

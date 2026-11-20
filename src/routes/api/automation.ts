@@ -1,4 +1,5 @@
 import { requireLegacyDataOwner } from '../../middlewares/orgScopeGates';
+import { requireModule } from '../../middlewares/requireModule';
 import { requireStaffPermission } from '../../middlewares/requirePermission';
 import { NextFunction, Request, Response, Router } from 'express';
 import { authMiddleware} from '../../middlewares/authMiddleware';
@@ -23,7 +24,9 @@ const router = Router();
 // questions into the bank, so it needs the same permissions as importing them by
 // hand; it used to need only a sign-in, so a student could add questions.
 // Importing on behalf of another user is checked in the handler.
-router.post('/bulk-import-questions', authMiddleware, requireStaffPermission('questions.import', 'questions.create'), bulkImportQuestions);
+// It is question import, so it is the `questionImport` module like /api/import-paper
+// (app.ts MODULE_GATED_ROUTES): a plan without it could otherwise bulk-load a bank.
+router.post('/bulk-import-questions', authMiddleware, requireModule('questionImport'), requireStaffPermission('questions.import', 'questions.create'), bulkImportQuestions);
 
 // Supervision & Control endpoints (Admin only)
 router.get('/status', authMiddleware, requireStaffPermission('org.integrations'), requireLegacyDataOwner('EPUB automation'), getAutomationStatus);

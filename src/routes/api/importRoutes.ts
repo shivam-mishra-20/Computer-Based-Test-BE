@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import multer from 'multer';
 import { preservingTenantContextOn } from '../../core/tenancy/requestContext';
+import { requireAiPolicySwitch } from '../../core/ai/featureGate';
 import path from 'path';
 import fs from 'fs';
 import { Types } from 'mongoose';
@@ -64,9 +65,9 @@ const upload = preservingTenantContextOn(multer({
  * POST /api/import-paper
  * Upload and process question paper
  */
-router.post('/import-paper', authMiddleware, requireStaffPermission('questions.import'), uploadLimiter, upload.single('questionPaper'), async (req, res) => {
+router.post('/import-paper', authMiddleware, requireStaffPermission('questions.import'), requireAiPolicySwitch('smart_import'), uploadLimiter, upload.single('questionPaper'), async (req, res) => {
   try {
-  const { subject, topic, ocrProvider = 'pdf-parse', mode, class: className, board, chapter, section, marks, provider } = req.body;
+  const { subject, topic, ocrProvider = 'pdf-parse', mode, class: className, board, chapter, section, marks } = req.body;
     const userId = (req as any).user.id;
     
     if (!req.file) {
@@ -96,7 +97,8 @@ router.post('/import-paper', authMiddleware, requireStaffPermission('questions.i
         chapter,
         section,
         marks: marks ? parseInt(marks) : undefined,
-        provider: provider === 'nvidia' ? 'nvidia' : provider === 'ollama' ? 'ollama' : undefined,
+        // `provider` (nvidia|ollama) is still accepted from older clients and ignored.
+        provider: undefined,
       }
     );
 

@@ -1,0 +1,277 @@
+{
+  "startedAt": "2026-10-31T07:16:31.435Z",
+  "finishedAt": "2026-10-31T07:17:41.974Z",
+  "failures": 1,
+  "rows": [
+    {
+      "provider": "gateway",
+      "check": "routing",
+      "status": "INFO",
+      "detail": "primary=groq secondary=openrouter freeOnly=forced maxRetries=2 timeout=30000ms"
+    },
+    {
+      "provider": "groq",
+      "check": "credentials",
+      "status": "PASS",
+      "detail": "API key present (value not shown)"
+    },
+    {
+      "provider": "groq",
+      "check": "enabled",
+      "status": "INFO",
+      "detail": "true"
+    },
+    {
+      "provider": "groq",
+      "check": "limits",
+      "status": "INFO",
+      "detail": "internal ceilings rpm=25 tpm=6500 rpd=900 (model)"
+    },
+    {
+      "provider": "openrouter",
+      "check": "credentials",
+      "status": "PASS",
+      "detail": "API key present (value not shown)"
+    },
+    {
+      "provider": "openrouter",
+      "check": "enabled",
+      "status": "INFO",
+      "detail": "true"
+    },
+    {
+      "provider": "openrouter",
+      "check": "limits",
+      "status": "INFO",
+      "detail": "internal ceilings rpm=15 tpm=∞ rpd=45 (account)"
+    },
+    {
+      "provider": "gemini",
+      "check": "credentials",
+      "status": "PASS",
+      "detail": "API key present (value not shown)"
+    },
+    {
+      "provider": "gemini",
+      "check": "enabled",
+      "status": "INFO",
+      "detail": "false · routable=false (under-18 terms; needs GEMINI_UNDER18_USE_AUTHORIZED)"
+    },
+    {
+      "provider": "gemini",
+      "check": "limits",
+      "status": "INFO",
+      "detail": "internal ceilings rpm=8 tpm=200000 rpd=200 (model)"
+    },
+    {
+      "provider": "groq",
+      "check": "catalog",
+      "status": "PASS",
+      "detail": "HTTP 200, 11 active models"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "check": "in catalog",
+      "status": "PASS",
+      "detail": "verified 2026-10-31T06:40:00Z"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "check": "price",
+      "status": "INFO",
+      "detail": "not exposed by the API — free plan assumed from the account, not verified"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "check": "text",
+      "status": "PASS",
+      "detail": "316ms \"ok\""
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "check": "account limits",
+      "status": "INFO",
+      "detail": "requests/day=1000 (left 999) tokens/min=8000 (left 7895)"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "check": "json",
+      "status": "PASS",
+      "detail": "538ms {\"answer\":5}"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "check": "in catalog",
+      "status": "PASS",
+      "detail": "verified 2026-10-31T06:40:00Z"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "check": "price",
+      "status": "INFO",
+      "detail": "not exposed by the API — free plan assumed from the account, not verified"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "check": "text",
+      "status": "PASS",
+      "detail": "435ms \"ok\""
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "check": "account limits",
+      "status": "INFO",
+      "detail": "requests/day=1000 (left 999) tokens/min=8000 (left 7748)"
+    },
+    {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "check": "json",
+      "status": "PASS",
+      "detail": "404ms {\"answer\":5}"
+    },
+    {
+      "provider": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "check": "in catalog",
+      "status": "PASS",
+      "detail": "verified 2026-10-31T06:40:00Z · PREVIEW"
+    },
+    {
+      "provider": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "check": "price",
+      "status": "INFO",
+      "detail": "not exposed by the API — free plan assumed from the account, not verified"
+    },
+    {
+      "provider": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "check": "text",
+      "status": "PASS",
+      "detail": "107ms \"ok\""
+    },
+    {
+      "provider": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "check": "account limits",
+      "status": "INFO",
+      "detail": "requests/day=1000 (left 998) tokens/min=8000 (left 7921)"
+    },
+    {
+      "provider": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "check": "json",
+      "status": "PASS",
+      "detail": "205ms {\"answer\": 5}"
+    },
+    {
+      "provider": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "check": "vision",
+      "status": "PASS",
+      "detail": "415ms \"Q.7 A body of mass 2 kg moving at 10 m/s is brought to rest \""
+    },
+    {
+      "provider": "openrouter",
+      "check": "catalog",
+      "status": "PASS",
+      "detail": "HTTP 200, 420 active models"
+    },
+    {
+      "provider": "openrouter",
+      "check": "account",
+      "status": "INFO",
+      "detail": "free_tier=true credit_limit=100 usage=0"
+    },
+    {
+      "provider": "openrouter",
+      "model": "dots-studio/dots-3-note-preview:free",
+      "check": "in catalog",
+      "status": "PASS",
+      "detail": "verified 2026-10-31T06:40:00Z · PREVIEW"
+    },
+    {
+      "provider": "openrouter",
+      "model": "dots-studio/dots-3-note-preview:free",
+      "check": "price",
+      "status": "PASS",
+      "detail": "prompt/completion/request/image all 0"
+    },
+    {
+      "provider": "openrouter",
+      "model": "dots-studio/dots-3-note-preview:free",
+      "check": "text",
+      "status": "PASS",
+      "detail": "543ms \"ok\" cost=0"
+    },
+    {
+      "provider": "openrouter",
+      "model": "dots-studio/dots-3-note-preview:free",
+      "check": "json",
+      "status": "PASS",
+      "detail": "594ms {\"answer\": 5}"
+    },
+    {
+      "provider": "openrouter",
+      "model": "dots-studio/dots-3-note-preview:free",
+      "check": "vision",
+      "status": "FAIL",
+      "detail": "4762ms \"**Question:** Q.7 A body of mass $2\\text{ kg}$ moving at $10\""
+    },
+    {
+      "provider": "gemini",
+      "check": "catalog",
+      "status": "PASS",
+      "detail": "HTTP 200, 60 active models"
+    },
+    {
+      "provider": "gemini",
+      "model": "gemini-3.8-flash",
+      "check": "in catalog",
+      "status": "PASS",
+      "detail": "verified 2026-10-31T06:40:00Z"
+    },
+    {
+      "provider": "gemini",
+      "model": "gemini-3.8-flash",
+      "check": "price",
+      "status": "INFO",
+      "detail": "not exposed by the API — free plan assumed from the account, not verified"
+    },
+    {
+      "provider": "gemini",
+      "model": "gemini-3.8-flash",
+      "check": "text",
+      "status": "INFO",
+      "detail": "TIMEOUT: This operation was aborted"
+    },
+    {
+      "provider": "gateway",
+      "check": "task:generation",
+      "status": "PASS",
+      "detail": "groq:openai/gpt-oss-120b → openrouter:dots-studio/dots-3-note-preview:free"
+    },
+    {
+      "provider": "gateway",
+      "check": "task:fast",
+      "status": "PASS",
+      "detail": "groq:openai/gpt-oss-20b → openrouter:dots-studio/dots-3-note-preview:free"
+    },
+    {
+      "provider": "gateway",
+      "check": "task:vision",
+      "status": "PASS",
+      "detail": "groq:qwen/qwen3.8-27b → openrouter:dots-studio/dots-3-note-preview:free"
+    }
+  ]
+}

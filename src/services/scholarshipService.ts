@@ -4,6 +4,19 @@ import { getClassQuestionModel } from '../models/ClassQuestion';
 import { Types } from 'mongoose';
 import { randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import { scorePaper, questionKind, type QuestionKey, type ResponseInput } from './assessment/assessmentScoring';
+import {
+  parseQuestionSource,
+  pipelineSubjectPool,
+  questionSourceOf,
+  stratifiedPick,
+  type QuestionSource,
+} from './questionBank/paperBank';
+import {
+  countPaperEligible,
+  findPipelineQuestionsByIds,
+  paperCandidates,
+  pipelineBankEnabled,
+} from './questionBank/pipelineBank';
 
 /**
  * The question bank this engine draws from. Questions were tagged
@@ -193,7 +206,43 @@ async function generateLogicalShareLink(testName: string, eligibleClasses: numbe
   return candidate;
 }
 
+// ── Public and private papers ───────────────────────────────────────────────
+//
+// A public paper (the default, and every paper made before this option) is
+// listed on the AGAT page and has a readable link: "agat-test-class-8".
+// A private paper is not listed anywhere public, is never chosen for a family
+// that did not bring its link, and its link ends in 80 random bits so it
+// cannot be guessed from the paper's name or class.
+
+export type TestVisibility = 'public' | 'private';
+
+export function isPrivateTest(test: { visibility?: unknown } | null | undefined): boolean {
+  return test?.visibility === 'private';
+}
+
+export function parseVisibility(value: unknown): TestVisibility | null {
+  const v = String(value ?? '').trim().toLowerCase();
+  return v === 'private' || v === 'public' ? v : null;
+}
+
+/** "<readable-slug>-<20 hex chars>" — matches the link format AGTS accepts ([a-z0-9-], ≤120). */
+async function generatePrivateShareLink(testName: string, eligibleClasses: number[]): Promise<string> {
+  const classPart = (eligibleClasses || []).slice().sort((a, b) => a - b).join('-');
+  const slug = `${slugify(testName || 'agat-test') || 'agat-test'}${classPart ? `-class-${classPart}` : ''}`.slice(0, 80).replace(/-+$/, '');
+  for (;;) {
+    const candidate = `${slug}-${randomBytes(10).toString('hex')}`;
+    if (!(await ScholarshipTest.findOne({ shareLink: candidate }).lean())) return candidate;
+  }
+}
+
 async function ensureLogicalShareLink(test: any): Promise<string> {
+  // A private paper keeps its secret link; it is never swapped for a readable one.
+  if (isPrivateTest(test)) {
+    if (test?.shareLink) return test.shareLink;
+    const secret = await generatePrivateShareLink(test?.testName, test?.eligibleClasses || []);
+    await ScholarshipTest.updateOne({ _id: test._id }, { shareLink: secret });
+    return secret;
+  }
   if (test?.shareLink && !isLegacyRandomShareLink(test.shareLink)) {
     return test.shareLink;
   }
@@ -360,6 +409,12 @@ function existingAttemptResponse(existing: any, requestName: string) {
 export interface AttemptExtras {
   program?: 'agts';
   leadId?: Types.ObjectId;
+  /**
+   * The caller already resolved this paper through its share link (AGTS
+   * looks the paper up by the link, then passes its id). Required to start a
+   * PRIVATE paper by id; a private paper named by its link needs nothing more.
+   */
+  linkVerified?: boolean;
 }
 
 export async function createScholarshipAttempt(
@@ -388,6 +443,7 @@ export async function createScholarshipAttempt(
   let scholarshipTestId = '';
   let scholarshipTestName = '';
   let scholarshipShareLink = '';
+  let questionSource: QuestionSource = 'legacy';
 
   let resolvedClassLevel: number | undefined =
     classLevel !== undefined && classLevel !== null ? Number(classLevel) : undefined;
@@ -398,6 +454,11 @@ export async function createScholarshipAttempt(
       : await ScholarshipTest.findOne({ shareLink: testId }).lean();
 
     if (!test || !test.isActive) {
+      throw new Error('Selected test is not available');
+    }
+
+    // A private paper is open to whoever holds its link — never to its id.
+    if (isPrivateTest(test) && !extras.linkVerified && String(testId) !== String(test.shareLink || '')) {
       throw new Error('Selected test is not available');
     }
 
@@ -425,6 +486,7 @@ export async function createScholarshipAttempt(
     scholarshipTestId = test._id.toString();
     scholarshipTestName = test.testName || '';
     scholarshipShareLink = test.shareLink || '';
+    questionSource = questionSourceOf(test);
 
     // Enforce: one attempt per phone per test.
     const existing = await ScholarshipAttempt.findOne({
@@ -471,7 +533,24 @@ export async function createScholarshipAttempt(
   const allQuestionIds: string[] = [];
   const usedQuestionIds = new Set<string>();
 
-  for (const subject of subjects) {
+  // Pipeline papers: chapter-spread random pick from the whole eligible pool.
+  for (const subject of questionSource === 'pipeline' ? subjects : []) {
+    const pool = await paperCandidates(resolvedClassLevel, pipelineSubjectPool(subject, resolvedClassLevel));
+    const picked = stratifiedPick(pool, questionsPerSubject, usedQuestionIds);
+    if (picked.length < questionsPerSubject) {
+      throw new Error(
+        `Questions for Class ${resolvedClassLevel} - ${subject} are not available yet. ` +
+          `Required: ${questionsPerSubject}, Found: ${picked.length}`
+      );
+    }
+    const questionIds = picked.map((q) => String(q._id));
+    questionIds.forEach((id) => usedQuestionIds.add(id));
+    subjectQuestions[subject] = questionIds;
+    allQuestionIds.push(...questionIds);
+  }
+
+  // Main-database papers: the original selection, unchanged.
+  for (const subject of questionSource === 'pipeline' ? [] : subjects) {
     const subjectPool = expandSubjectAliases(subject);
     const questions = await ClassQuestionModel.find({
       subject: { $in: subjectPool },
@@ -521,6 +600,7 @@ export async function createScholarshipAttempt(
       durationMins,
       questions: allQuestionIds,
       subjectQuestions,
+      ...(questionSource === 'pipeline' ? { questionSource } : {}),
       status: 'in-progress',
       ...(extras.program ? { program: extras.program } : {}),
       ...(extras.leadId ? { leadId: extras.leadId } : {}),
@@ -562,10 +642,13 @@ export async function createScholarshipAttempt(
  * The server's answer key for an attempt's paper, in the order the candidate
  * saw it. Shared by grading and by the AGTS report so both read one key.
  */
-export async function loadAttemptPaper(attempt: { classLevel: number; questions: string[] }) {
+export async function loadAttemptPaper(attempt: { classLevel: number; questions: string[]; questionSource?: string }) {
   const ClassQuestionModel = getClassQuestionModel(`Class ${attempt.classLevel}`);
   const ids = (attempt.questions || []).filter((id) => Types.ObjectId.isValid(String(id)));
-  const docs = await ClassQuestionModel.find({ _id: { $in: ids.map((id) => new Types.ObjectId(id)) } }).lean();
+  const docs =
+    questionSourceOf(attempt) === 'pipeline'
+      ? await findPipelineQuestionsByIds(attempt.classLevel, ids)
+      : await ClassQuestionModel.find({ _id: { $in: ids.map((id) => new Types.ObjectId(id)) } }).lean();
   const byId = new Map(docs.map((q: any) => [String(q._id), q]));
   const ordered = ids.map((id) => byId.get(String(id))).filter(Boolean) as any[];
   const keys: QuestionKey[] = ordered.map((q: any) => ({
@@ -694,7 +777,10 @@ async function assertAnswerBelongsToPaper(attempt: any, answer: NormalizedAnswer
   }
   if (answer.chosenOptionId && Types.ObjectId.isValid(answer.chosenOptionId)) {
     const ClassQuestionModel = getClassQuestionModel(`Class ${attempt.classLevel}`);
-    const q: any = await ClassQuestionModel.findById(answer.questionId).select('options._id type').lean();
+    const q: any =
+      questionSourceOf(attempt) === 'pipeline'
+        ? (await findPipelineQuestionsByIds(attempt.classLevel, [answer.questionId], { select: 'options type' }))[0]
+        : await ClassQuestionModel.findById(answer.questionId).select('options._id type').lean();
     const optionIds = new Set((q?.options || []).map((o: any) => String(o._id)));
     if (optionIds.size > 0 && !optionIds.has(String(answer.chosenOptionId))) {
       throw new Error('Option is not part of this question');
@@ -970,11 +1056,16 @@ export async function getScholarshipAttemptReview(attemptId: string) {
   }
 
   const ClassQuestionModel = getClassQuestionModel(`Class ${attempt.classLevel}`);
-  const questions = await ClassQuestionModel.find({
-    _id: { $in: attempt.questions.map((id) => new Types.ObjectId(id)) },
-  })
-    .select('_id text type options subject chapter topic marks difficulty correctAnswerText')
-    .lean();
+  const questions =
+    questionSourceOf(attempt) === 'pipeline'
+      ? await findPipelineQuestionsByIds(attempt.classLevel, attempt.questions, {
+          select: '_id text type options subject chapter topic marks difficulty correctAnswerText diagramUrl',
+        })
+      : await ClassQuestionModel.find({
+          _id: { $in: attempt.questions.map((id) => new Types.ObjectId(id)) },
+        })
+          .select('_id text type options subject chapter topic marks difficulty correctAnswerText')
+          .lean();
 
   const questionMap = new Map(questions.map((q: any) => [q._id.toString(), q]));
   const answerMap = new Map(attempt.answers.map((a: any) => [a.questionId, a]));
@@ -1013,6 +1104,7 @@ export async function getScholarshipAttemptReview(attemptId: string) {
         awardedMarks,
         isCorrect,
         correctAnswerText: q.correctAnswerText || (correctOption?.text || ''),
+        ...(q.diagramUrl ? { diagramUrl: q.diagramUrl } : {}),
         correctOptionId: correctOption?._id ? String(correctOption._id) : '',
         selectedOptionId: ans?.chosenOptionId ? String(ans.chosenOptionId) : '',
         selectedOptionText: selectedOption?.text || '',
@@ -1069,11 +1161,14 @@ export async function updateScholarshipAttemptReview(
   const markUpdates = Array.isArray(payload?.questionMarks) ? payload.questionMarks : [];
 
   const ClassQuestionModel = getClassQuestionModel(`Class ${attempt.classLevel}`);
-  const questions = await ClassQuestionModel.find({
-    _id: { $in: attempt.questions.map((id) => new Types.ObjectId(id)) },
-  })
-    .select('_id marks')
-    .lean();
+  const questions =
+    questionSourceOf(attempt) === 'pipeline'
+      ? await findPipelineQuestionsByIds(attempt.classLevel, attempt.questions, { select: '_id marks' })
+      : await ClassQuestionModel.find({
+          _id: { $in: attempt.questions.map((id) => new Types.ObjectId(id)) },
+        })
+          .select('_id marks')
+          .lean();
 
   const maxMarksByQuestionId = new Map(
     questions.map((q: any) => [String(q._id), Number(q?.marks || 1)])
@@ -1148,10 +1243,25 @@ export async function createScholarshipTest(testData: any) {
     throw new Error('At least one valid subject is required');
   }
 
-  const shareLink = await generateLogicalShareLink(
-    testData.testName,
-    testData.eligibleClasses || []
-  );
+  // A paper made without naming a bank keeps the original behaviour (main
+  // database). The website's builder names 'pipeline'.
+  const questionSource = parseQuestionSource(testData.questionSource) ?? 'legacy';
+  if (questionSource === 'pipeline') {
+    await assertPaperCanBeFilled(
+      (testData.eligibleClasses || []).map(Number),
+      normalizedSubjects,
+      Number(testData.questionsPerSubject) || 15,
+      'pipeline',
+    );
+  }
+
+  // Public unless the builder says otherwise — as every paper has been.
+  const visibility: TestVisibility = parseVisibility(testData.visibility) ?? 'public';
+
+  const shareLink =
+    visibility === 'private'
+      ? await generatePrivateShareLink(testData.testName, testData.eligibleClasses || [])
+      : await generateLogicalShareLink(testData.testName, testData.eligibleClasses || []);
 
   const test = await ScholarshipTest.create({
     testName: testData.testName,
@@ -1161,9 +1271,126 @@ export async function createScholarshipTest(testData: any) {
     durationMins: testData.durationMins || 60,
     questionsPerSubject: testData.questionsPerSubject || 15,
     shareLink,
+    ...(questionSource === 'pipeline' ? { questionSource } : {}),
+    ...(visibility === 'private' ? { visibility } : {}),
   });
 
   return test;
+}
+
+/**
+ * Make a paper public or private.
+ *
+ * Going private REPLACES its link with a secret one: the readable link
+ * ("agat-test-class-8") is guessable and may already be posted publicly, so
+ * keeping it would leave the paper open to anyone. Going public keeps the
+ * current link working (people already holding it can still use it) and lists
+ * the paper on the AGAT page. Attempts already started are unaffected either way.
+ */
+export async function setScholarshipTestVisibility(testId: string, visibilityIn: unknown) {
+  const visibility = parseVisibility(visibilityIn);
+  if (!visibility) throw httpError(400, "visibility must be 'public' or 'private'");
+  if (!Types.ObjectId.isValid(testId)) throw httpError(404, 'Test not found');
+  const test: any = await ScholarshipTest.findById(testId).lean();
+  if (!test) throw httpError(404, 'Test not found');
+
+  const set: Record<string, unknown> = { visibility };
+  if (visibility === 'private' && !isPrivateTest(test)) {
+    set.shareLink = await generatePrivateShareLink(test.testName, test.eligibleClasses || []);
+  }
+  await ScholarshipTest.updateOne({ _id: test._id }, { $set: set });
+  return { ...test, ...set };
+}
+
+// ── Which bank a paper draws from ───────────────────────────────────────────
+
+const PAPER_CLASSES = [7, 8, 9, 10, 11, 12] as const;
+const PAPER_SUBJECTS = ['Math', 'Science', 'English', 'History'] as const;
+
+function httpError(status: number, message: string, code?: string) {
+  const err: any = new Error(message);
+  err.status = status;
+  if (code) err.code = code;
+  return err;
+}
+
+/**
+ * Questions a paper subject can draw on in one class, from one bank — the
+ * same filter attempt creation selects with, so "available" means "a paper
+ * can actually be assembled".
+ */
+export async function countPaperQuestions(classLevel: number, subject: string, source: QuestionSource): Promise<number> {
+  if (source === 'pipeline') return countPaperEligible(classLevel, pipelineSubjectPool(subject, classLevel));
+  return getClassQuestionModel(`Class ${classLevel}`).countDocuments({
+    subject: { $in: expandSubjectAliases(subject) },
+    board: SCHOLARSHIP_BOARD_PATTERN,
+    isActive: true,
+  });
+}
+
+/** Refuse a paper its bank cannot fill, naming every class/subject that falls short. */
+async function assertPaperCanBeFilled(classes: number[], subjects: string[], perSubject: number, source: QuestionSource) {
+  if (source === 'pipeline' && !pipelineBankEnabled()) {
+    throw httpError(503, 'The new question bank is not configured on this server.', 'QUESTION_BANK_NOT_CONFIGURED');
+  }
+  const short: string[] = [];
+  for (const classLevel of classes) {
+    for (const subject of subjects) {
+      const available = await countPaperQuestions(classLevel, subject, source);
+      if (available < perSubject) short.push(`Class ${classLevel} ${subject} (${available} of ${perSubject})`);
+    }
+  }
+  if (short.length > 0) {
+    throw httpError(
+      400,
+      `The question bank cannot fill this paper yet: ${short.join(', ')}. ` +
+        'Remove those classes or subjects, or lower the questions per subject.',
+      'PAPER_BANK_TOO_SMALL',
+    );
+  }
+}
+
+/** Per class and subject, how many questions a paper could draw from a bank. */
+export async function getScholarshipBankAvailability(sourceIn: unknown) {
+  const source = parseQuestionSource(sourceIn) ?? 'pipeline';
+  const enabled = source === 'legacy' || pipelineBankEnabled();
+  const classes: Record<string, Record<string, number>> = {};
+  if (enabled) {
+    await Promise.all(
+      PAPER_CLASSES.map(async (classLevel) => {
+        const row: Record<string, number> = {};
+        await Promise.all(
+          PAPER_SUBJECTS.map(async (subject) => {
+            row[subject] = await countPaperQuestions(classLevel, subject, source);
+          }),
+        );
+        classes[String(classLevel)] = row;
+      }),
+    );
+  }
+  return { source, enabled, subjects: PAPER_SUBJECTS, classes };
+}
+
+/**
+ * Point a paper at a bank. Only the paper's `questionSource` is written;
+ * attempts already started keep the bank they were drawn from.
+ */
+export async function setScholarshipTestQuestionSource(testId: string, sourceIn: unknown) {
+  const source = parseQuestionSource(sourceIn);
+  if (!source) throw httpError(400, "questionSource must be 'pipeline' or 'legacy'");
+  if (!Types.ObjectId.isValid(testId)) throw httpError(404, 'Test not found');
+  const test: any = await ScholarshipTest.findById(testId).lean();
+  if (!test) throw httpError(404, 'Test not found');
+  if (source === 'pipeline') {
+    await assertPaperCanBeFilled(
+      (test.eligibleClasses || []).map(Number),
+      normalizeSubjects(test.subjects || []),
+      Number(test.questionsPerSubject) || 15,
+      'pipeline',
+    );
+  }
+  await ScholarshipTest.updateOne({ _id: test._id }, { $set: { questionSource: source } });
+  return { ...test, questionSource: source };
 }
 
 export async function getScholarshipTestPreview(testId: string, classLevel?: number) {
@@ -1193,7 +1420,50 @@ export async function getScholarshipTestPreview(testId: string, classLevel?: num
     throw new Error('Test has no valid subjects configured for preview');
   }
 
-  for (const subject of normalizedSubjects) {
+  const questionSource = questionSourceOf(test);
+  const perSubject = test.questionsPerSubject || 15;
+
+  // Pipeline papers: the same chapter-spread pick an attempt would get.
+  for (const subject of questionSource === 'pipeline' ? normalizedSubjects : []) {
+    const pool = await paperCandidates(previewClass, pipelineSubjectPool(subject, previewClass));
+    if (pool.length < perSubject) {
+      throw new Error(
+        `Not enough AGTS questions for Class ${previewClass} - ${subject}. ` +
+          `Required: ${perSubject}, Found: ${pool.length}`
+      );
+    }
+    const picked = stratifiedPick(pool, perSubject, usedPreviewQuestionIds);
+    picked.forEach((q) => usedPreviewQuestionIds.add(String(q._id)));
+    const docs = await findPipelineQuestionsByIds(previewClass, picked.map((q) => q._id));
+    const byId = new Map(docs.map((q: any) => [String(q._id), q]));
+    const ordered = picked.map((q) => byId.get(String(q._id))).filter(Boolean) as any[];
+    totalSelected += ordered.length;
+    bySubject.push({
+      subject,
+      available: pool.length,
+      selected: ordered.length,
+      questions: ordered.map((q: any) => ({
+        _id: q._id.toString(),
+        text: q.text,
+        type: q.type,
+        subject: q.subject,
+        chapter: q.chapter,
+        topic: q.topic,
+        difficulty: q.difficulty,
+        marks: q.marks || 1,
+        board: q.board,
+        options: q.options || [],
+        correctAnswerText: q.correctAnswerText || '',
+        explanation: q.explanation || '',
+        diagramUrl: q.diagramUrl || '',
+        questionOrigin: q.questionOrigin || '',
+        bookQuestionRef: q.bookQuestionRef || '',
+      })),
+    });
+  }
+
+  // Main-database papers: unchanged.
+  for (const subject of questionSource === 'pipeline' ? [] : normalizedSubjects) {
     const subjectPool = expandSubjectAliases(subject);
     const availableQuestions = await ClassQuestionModel.find({
       subject: { $in: subjectPool },
@@ -1250,6 +1520,7 @@ export async function getScholarshipTestPreview(testId: string, classLevel?: num
       questionsPerSubject: test.questionsPerSubject,
       subjects: normalizedSubjects,
       eligibleClasses: test.eligibleClasses,
+      questionSource,
     },
     previewClass,
     totalSelected,
@@ -1257,12 +1528,18 @@ export async function getScholarshipTestPreview(testId: string, classLevel?: num
   };
 }
 
-export async function getActiveScholarshipTests() {
-  return ScholarshipTest.find({ isActive: true }).sort({ createdAt: -1 });
+/** Active papers; private ones only for staff (the test builder). */
+export async function getActiveScholarshipTests(opts: { includePrivate?: boolean } = {}) {
+  const filter: Record<string, unknown> = { isActive: true };
+  if (!opts.includePrivate) filter.visibility = { $ne: 'private' };
+  return ScholarshipTest.find(filter).sort({ createdAt: -1 });
 }
 
-export async function getScholarshipTestById(testId: string) {
-  return ScholarshipTest.findById(testId);
+/** One paper by id; a private one only for staff (its id must not reveal its link). */
+export async function getScholarshipTestById(testId: string, opts: { includePrivate?: boolean } = {}) {
+  const test = await ScholarshipTest.findById(testId);
+  if (test && isPrivateTest(test) && !opts.includePrivate) return null;
+  return test;
 }
 
 export async function deleteScholarshipTest(testId: string) {
@@ -1280,6 +1557,7 @@ export async function getTestShareLink(testId: string) {
   return {
     shareLink: logicalShareLink,
     testName: test.testName,
+    visibility: isPrivateTest(test) ? 'private' : 'public',
     publicUrl: `${resolveFrontendBaseUrl()}/agts?test=${encodeURIComponent(logicalShareLink)}`,
   };
 }

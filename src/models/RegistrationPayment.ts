@@ -70,11 +70,19 @@ export interface IRegistrationPayment extends Document {
     group?: string;
     bankReference?: string;
     message?: string;
+    /** What the payer actually paid towards the order: `totalMinor` less any offer discount. */
     amountMinor: number;
+    /** Taken off by Cashfree offers (a coupon in the Cashfree dashboard). The order is paid in full. */
+    discountMinor?: number;
+    offers?: { code?: string; title?: string; discountMinor: number }[];
+    /** A convenience fee the payer paid on top; not ours, never refunded by us. */
+    surchargeMinor?: number;
     paidAt: Date;
   };
-  /** The last thing Cashfree said, for an order that is not paid. */
+  /** The last thing Cashfree said, for an order that is not paid. PAID_MISMATCH: paid at Cashfree, but not for this order's amount. */
   providerStatus?: string;
+  /** Why a PAID_MISMATCH order did not count as paid, for staff. */
+  mismatchReason?: string;
   lastAttempt?: { status: string; message?: string; at?: Date };
   lastCheckedAt?: Date;
   /** Who last made us look: the applicant returning, the webhook, or staff. */
@@ -165,12 +173,16 @@ const registrationPaymentSchema = new Schema<IRegistrationPayment>(
         bankReference: String,
         message: String,
         amountMinor: Number,
+        discountMinor: Number,
+        offers: { type: [{ code: String, title: String, discountMinor: Number }], _id: false, default: undefined },
+        surchargeMinor: Number,
         paidAt: Date,
       },
       _id: false,
       required: false,
     },
     providerStatus: { type: String },
+    mismatchReason: { type: String, maxlength: 300 },
     lastAttempt: { type: { status: String, message: String, at: Date }, _id: false, required: false },
     lastCheckedAt: { type: Date },
     lastCheckedBy: { type: String, enum: ['applicant', 'webhook', 'staff', 'system'] },

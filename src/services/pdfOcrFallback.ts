@@ -10,7 +10,7 @@
  *     extract selectable text
  *     IF sufficient  → keep it (digital page — never rendered)
  *     ELSE           → render the page to a PNG (~300 DPI) and run the SAME
- *                      NVIDIA Vision OCR used for image uploads (injected as
+ *                      gateway vision OCR used for image uploads (injected as
  *                      `ocr`, i.e. services/aiService.extractTextFromImage),
  *                      then use the OCR text for that page.
  *
@@ -41,7 +41,7 @@ export interface PdfOcrResult {
 
 export interface PdfOcrOptions {
   /** The image OCR function — pass services/aiService.extractTextFromImage so we
-   *  reuse the EXACT engine image uploads use (NVIDIA Vision, Tesseract fallback). */
+   *  reuse the EXACT engine image uploads use (gateway vision, Tesseract fallback). */
   ocr: (imageBuffer: Buffer) => Promise<string>;
   /** A page with fewer than this many chars of selectable text is OCR'd. */
   minChars?: number;
@@ -138,7 +138,7 @@ export async function extractPdfTextWithOcrFallback(
           try {
             console.log(`[PDF OCR] Rendering page ${n}`);
             const png = await renderPageToPng(page, canvasFactory, scale);
-            console.log(`[PDF OCR] Running NVIDIA OCR on page ${n}`);
+            console.log(`[PDF OCR] Running vision OCR on page ${n}`);
             opts.onOcrPage?.(n, totalPages);
             ocrText = (await opts.ocr(png)).trim();
             console.log(`[PDF OCR] OCR returned ${ocrText.length} chars for page ${n}`);

@@ -17,11 +17,16 @@
  * questions are held with services/importPreview on that record, gzipped,
  * for the same review window.
  *
- * The work runs in the process that accepted the upload, as Smart Import's
- * does. The upload itself is not stored, so a restart mid-job cannot resume
- * it: the job stops beating, and the next status read reports it as
- * INTERRUPTED so the teacher can upload again — it never shows "processing"
- * forever.
+ * PERSISTENT (since 2026-11-03) wherever AI queues run on Redis: the upload is
+ * staged in storage and the job runs from the `ai-document-import` BullMQ
+ * queue (services/aiJobs/documentImportJobs.ts) on whichever instance runs AI
+ * workers, so a restart, a deploy or a crashed worker no longer loses it — the
+ * queue re-runs it, and capacity exhaustion defers it instead of failing it.
+ *
+ * In-process (no Redis, AI_PERSISTENT_JOBS=false, or the upload could not be
+ * staged) the work runs in the process that accepted the upload, as before:
+ * a restart mid-job cannot resume it; the job stops beating, and the next
+ * status read reports it as INTERRUPTED so the teacher can upload again.
  *
  * ── Expiry ──────────────────────────────────────────────────────────────────
  * Job records do not pile up: a sweep (sweepGenerationJobs) marks abandoned
@@ -35,6 +40,7 @@ import { ImportBatch } from '../models/ImportedQuestion';
 import { clearPreview, getPreview, newPreviewId, previewTtlMs, setPreview, type PreviewQuestion } from './importPreview';
 import { withoutTenantScope } from '../core/tenancy/context';
 import { refundForSubject } from '../core/subscriptions/usage';
+import { jobStateOfImportBatch, type JobState } from '../queues/jobState';
 import {
   EmptySourceError,
   OcrUnavailableError,
@@ -149,7 +155,7 @@ async function updateRunning(jobId: string, set: Record<string, unknown>): Promi
   }
 }
 
-async function failJob(jobId: string, code: string, message: string, detail?: string): Promise<void> {
+export async function failJob(jobId: string, code: string, message: string, detail?: string): Promise<void> {
   try {
     const result = await ImportBatch.updateOne(
       { _id: jobId, status: 'processing' },
@@ -171,15 +177,20 @@ async function failJob(jobId: string, code: string, message: string, detail?: st
   }
 }
 
-async function runJob(
+/**
+ * Generate, store the preview, complete the record. Throws whatever the
+ * generator threw; the caller decides between failing, retrying and
+ * deferring. Returns false when the job was closed before it started.
+ */
+export async function executeGeneration(
   jobId: string,
   source: GenerationSource,
   buffer: Buffer,
   options: AIGenerationOptions,
-): Promise<void> {
+): Promise<boolean> {
   const startedAt = Date.now();
   // Discarded, or reported failed, while it waited: nothing to do.
-  if (!(await updateRunning(jobId, { stage: 'reading', heartbeatAt: new Date() }))) return;
+  if (!(await updateRunning(jobId, { stage: 'reading', heartbeatAt: new Date() }))) return false;
 
   const progress: GenerationProgress = {
     onStage: (stage, detail) => {
@@ -191,40 +202,53 @@ async function runJob(
     },
   };
 
-  try {
-    const result =
-      source === 'pdf'
-        ? await generateQuestionsFromPDF(buffer, options, progress)
-        : await generateQuestionsFromImage(buffer, options, progress);
-    const questions = toPreviewQuestions(result.questions);
+  const result =
+    source === 'pdf'
+      ? await generateQuestionsFromPDF(buffer, options, progress)
+      : await generateQuestionsFromImage(buffer, options, progress);
+  const questions = toPreviewQuestions(result.questions);
 
-    // Preview first, so a poll never sees 'completed' with nothing to review.
-    await setPreview(jobId, questions);
-    const completed = await updateRunning(jobId, {
-      status: 'completed',
-      stage: 'completed',
-      totalQuestions: questions.length,
-      processedQuestions: questions.length,
-      generationMetadata: JSON.parse(JSON.stringify(result.metadata)),
-      processingCompleted: new Date(),
-      totalProcessingTime: Date.now() - startedAt,
-      heartbeatAt: new Date(),
-    });
-    if (!completed) await clearPreview(jobId); // timed out or discarded meanwhile
-    console.log(`[AI Job ${jobId}] ${completed ? 'completed' : 'finished after it was closed'}: ${questions.length} question(s) in ${Date.now() - startedAt} ms`);
+  // Preview first, so a poll never sees 'completed' with nothing to review.
+  await setPreview(jobId, questions);
+  const completed = await updateRunning(jobId, {
+    status: 'completed',
+    stage: 'completed',
+    totalQuestions: questions.length,
+    processedQuestions: questions.length,
+    generationMetadata: JSON.parse(JSON.stringify(result.metadata)),
+    processingCompleted: new Date(),
+    totalProcessingTime: Date.now() - startedAt,
+    heartbeatAt: new Date(),
+  });
+  if (!completed) await clearPreview(jobId); // timed out or discarded meanwhile
+  console.log(`[AI Job ${jobId}] ${completed ? 'completed' : 'finished after it was closed'}: ${questions.length} question(s) in ${Date.now() - startedAt} ms`);
+  return true;
+}
+
+/** The record's failure for a generator error: code, teacher-facing message, log detail. */
+export function generationFailure(error: unknown, source: GenerationSource): { code: string; message: string; detail?: string } {
+  if (error instanceof EmptySourceError || error instanceof OcrUnavailableError) {
+    return { code: error.code, message: error.message };
+  }
+  return {
+    code: 'GENERATION_FAILED',
+    message: `Failed to generate questions from this ${source === 'pdf' ? 'PDF' : 'image'}.`,
+    detail: error instanceof Error ? error.message : String(error),
+  };
+}
+
+async function runJob(
+  jobId: string,
+  source: GenerationSource,
+  buffer: Buffer,
+  options: AIGenerationOptions,
+): Promise<void> {
+  try {
+    await executeGeneration(jobId, source, buffer, options);
   } catch (error) {
-    if (error instanceof EmptySourceError || error instanceof OcrUnavailableError) {
-      await failJob(jobId, error.code, error.message);
-    } else {
-      const detail = error instanceof Error ? error.message : String(error);
-      console.error(`[AI Job ${jobId}] generation failed:`, detail);
-      await failJob(
-        jobId,
-        'GENERATION_FAILED',
-        `Failed to generate questions from this ${source === 'pdf' ? 'PDF' : 'image'}.`,
-        detail,
-      );
-    }
+    const failure = generationFailure(error, source);
+    if (failure.code === 'GENERATION_FAILED') console.error(`[AI Job ${jobId}] generation failed:`, failure.detail);
+    await failJob(jobId, failure.code, failure.message, failure.detail);
   }
 }
 
@@ -246,7 +270,8 @@ export async function startGenerationJob(input: StartJobInput): Promise<string> 
     uploadedBy: input.userId,
     kind: 'ai-generate',
     status: 'processing',
-    heartbeatAt: { $gte: new Date(Date.now() - staleMs()) },
+    // A queued job does not beat while it waits for a worker; it is unfinished all the same.
+    $or: [{ heartbeatAt: { $gte: new Date(Date.now() - staleMs()) } }, { queueJobId: { $exists: true } }],
   });
   if (unfinished >= perUserLimit()) {
     throw new JobRejectedError(
@@ -270,12 +295,24 @@ export async function startGenerationJob(input: StartJobInput): Promise<string> 
     stage: 'queued',
     processingStarted: now,
     heartbeatAt: now,
-    ocrProvider: input.source === 'pdf' ? 'pdf-parse' : 'nvidia-vision',
+    ocrProvider: input.source === 'pdf' ? 'pdf-parse' : 'ai-vision',
     processingModel: 'ai-question-generation',
     generationOptions: storableOptions(input.options),
     uploadedBy: new Types.ObjectId(input.userId),
   });
   const jobId = String(job._id);
+
+  // Persistent where AI queues run on Redis: stage the upload and queue it.
+  // Falls through to the in-process path when that is not possible.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const persistent = require('./aiJobs/documentImportJobs');
+  if (persistent.persistentImportsEnabled()) {
+    try {
+      if (await persistent.queueGenerationJob(job, input)) return jobId;
+    } catch (error) {
+      console.warn(`[AI Job ${jobId}] could not queue persistently (${(error as Error).message}); running in-process`);
+    }
+  }
   live.add(jobId);
 
   // Created inside the request, so the beat and the deadline write under the
@@ -316,6 +353,8 @@ export async function startGenerationJob(input: StartJobInput): Promise<string> 
 export interface GenerationJobView {
   jobId: string;
   status: 'processing' | 'completed' | 'failed';
+  /** The shared job vocabulary (queues/jobState.ts). */
+  jobState: JobState;
   stage: string;
   sourceType: GenerationSource;
   fileName: string;
@@ -341,7 +380,10 @@ export async function getGenerationJob(jobId: string, userId: string): Promise<G
   if (!job) return null;
 
   const beatAge = Date.now() - new Date(job.heartbeatAt || job.createdAt).getTime();
-  if (job.status === 'processing' && !live.has(jobId) && beatAge > staleMs()) {
+  // A queue-backed job is alive while its queue entry is (it may wait, or be
+  // deferred for capacity, without beating); the AI job recovery sweep
+  // reconciles it against the queue.
+  if (job.status === 'processing' && !job.queueJobId && !live.has(jobId) && beatAge > staleMs()) {
     // Nothing has run it for a while: the process that held it is gone.
     const interrupted = await ImportBatch.updateOne(
       { ...filter, status: 'processing', heartbeatAt: job.heartbeatAt },
@@ -354,6 +396,7 @@ export async function getGenerationJob(jobId: string, userId: string): Promise<G
   const view: GenerationJobView = {
     jobId,
     status: job.status === 'uploading' ? 'processing' : (job.status as GenerationJobView['status']),
+    jobState: jobStateOfImportBatch(job),
     stage: job.stage || (job.status === 'processing' ? 'queued' : job.status),
     sourceType: job.fileType,
     fileName: job.originalFileName,
@@ -389,6 +432,10 @@ export async function discardGenerationJob(jobId: string, userId: string): Promi
   const removed = await ImportBatch.findOneAndDelete({ _id: jobId, uploadedBy: userId, kind: 'ai-generate' });
   if (!removed) return false;
   await clearPreview(jobId);
+  if (removed.queueJobId) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    await require('./aiJobs/documentImportJobs').discardQueuedImport(removed);
+  }
   return true;
 }
 
@@ -421,6 +468,7 @@ export async function sweepGenerationJobs(now = Date.now()): Promise<{ interrupt
     const abandoned = await ImportBatch.find({
       kind: 'ai-generate',
       status: 'processing',
+      queueJobId: { $exists: false },
       heartbeatAt: { $lt: new Date(now - staleMs()) },
     })
       .select('_id heartbeatAt')

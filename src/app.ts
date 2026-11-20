@@ -16,8 +16,15 @@ import testRoutes from './routes/api/testRoutes';
 import examRoutes from './routes/api/examRoutes';
 import attemptRoutes from './routes/api/attemptRoutes';
 import examReviewRoutes from './routes/api/examReviewRoutes';
+import aiGradingRoutes from './routes/api/aiGradingRoutes';
+import aiAdminRoutes from './routes/api/aiAdminRoutes';
+import doubtTutorRoutes from './routes/api/doubtTutorRoutes';
+import explanationRoutes from './routes/api/explanationRoutes';
+import insightRoutes from './routes/api/insightRoutes';
+import parentSummaryRoutes from './routes/api/parentSummaryRoutes';
 import reportRoutes from './routes/api/reportRoutes';
 import aiRoutes from './routes/api/aiRoutes';
+import questionBankRoutes from './routes/api/questionBankRoutes';
 import paperRoutes from './routes/api/paperRoutes';
 import analyticsRoutes from './routes/api/analyticsRoutes';
 import adminAnalyticsRoutes from './routes/api/adminAnalyticsRoutes';
@@ -179,6 +186,10 @@ const corsOptions: cors.CorsOptions = {
 		// never lets them outrank a signed token (tenantContext.ts).
 		'X-Org-Id',
 		'X-App-Id',
+		// Names a request so a repeat (double click, client retry) returns the
+		// same AI job or metered call instead of a second one. A web client
+		// that sends it without this listed fails the preflight outright.
+		'Idempotency-Key',
 	],
 	exposedHeaders: ['Content-Range', 'X-Content-Range', 'X-Request-Id'],
 	methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -364,6 +375,9 @@ const MODULE_GATED_ROUTES: [string, string][] = [
   ['/api/holidays', 'scheduling'],
   ['/api/homework', 'homework'],
   ['/api/doubts', 'doubts'],
+  ['/api/doubt-tutor', 'doubts'],
+  ['/api/explanations', 'questionBank'],
+  ['/api/insights', 'results'],
   // Smart import (upload → AI extraction → review → create paper). A path
   // prefix, so it gates every /api/import-paper/* route and nothing else
   // importRoutes serves. Must stay above `app.use('/api', importRoutes)`.
@@ -416,8 +430,16 @@ app.use('/api/tests', testRoutes);
 app.use('/api/exams', examRoutes);
 app.use('/api/attempts', attemptRoutes);
 app.use('/api/exam-review', examReviewRoutes);
+app.use('/api/ai-grading', aiGradingRoutes); // Teacher review of AI-suggested marks
+app.use('/api/ai-admin', aiAdminRoutes); // AI health, usage and institute AI policy
+app.use('/api/doubt-tutor', doubtTutorRoutes); // AI tutor hints for doubts, teacher-approved
+app.use('/api/explanations', explanationRoutes); // Cached, teacher-checked explanations
+app.use('/api/insights', insightRoutes); // Why you lost marks + bank-only practice sets
+app.use('/api/parent-summaries', parentSummaryRoutes); // Weekly parent summaries (institute side)
 app.use('/api/reports', reportRoutes);
 app.use('/api/ai', aiRoutes);
+// The question pipeline bank (QUESTION_DATABASE_URI), read-only, staff only.
+app.use('/api/question-bank', questionBankRoutes);
 app.use('/api/analytics', analyticsRoutes);
 app.use('/api/admin-analytics', adminAnalyticsRoutes);
 app.use('/api/admin', adminRoutes);

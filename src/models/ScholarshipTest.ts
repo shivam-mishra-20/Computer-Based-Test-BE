@@ -47,6 +47,31 @@ const scholarshipTestSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    /**
+     * Which bank new attempts on this paper draw questions from.
+     * Absent (every paper made before the pipeline bank) = the `class_N`
+     * banks of the main database, filtered to the Scholarship/AGTS board — as
+     * before. 'pipeline' = the question pipeline bank (QUESTION_DATABASE_URI).
+     * Each attempt records its own source, so changing this never affects an
+     * attempt already started.
+     */
+    questionSource: {
+      type: String,
+      enum: ['legacy', 'pipeline'],
+      required: false,
+    },
+    /**
+     * Who can find this paper.
+     * Absent or 'public' (every paper made before this option) = listed on
+     * the AGAT page, as before. 'private' = never listed and never picked
+     * automatically; it opens ONLY through its share link, which then carries
+     * an unguessable suffix (the database id does not open it).
+     */
+    visibility: {
+      type: String,
+      enum: ['public', 'private'],
+      required: false,
+    },
   },
   { timestamps: true }
 );
@@ -62,6 +87,8 @@ export interface IScholarshipTest extends mongoose.Document {
   createdBy: string;
   shareLink?: string;
   totalAttempts: number;
+  questionSource?: 'legacy' | 'pipeline';
+  visibility?: 'public' | 'private';
   createdAt: Date;
   updatedAt: Date;
 }

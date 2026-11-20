@@ -13,7 +13,7 @@ export interface IRagChunk extends Document {
   chunkId: string;
   text: string;
   nodeIds: string[];
-  embedding: number[];
+  embedding?: number[];
   meta?: Record<string, any>;
   createdAt: Date;
   expiresAt: Date;
@@ -25,7 +25,8 @@ const ragChunkSchema = new Schema<IRagChunk>(
     chunkId: { type: String, required: true },
     text: { type: String, required: true },
     nodeIds: [{ type: String }],
-    embedding: { type: [Number], required: true },
+    // Only on rows written before 2026-10-31 (NVIDIA embeddings); retrieval is BM25 now.
+    embedding: { type: [Number], required: false, default: undefined },
     meta: { type: Schema.Types.Mixed },
     expiresAt: {
       type: Date,

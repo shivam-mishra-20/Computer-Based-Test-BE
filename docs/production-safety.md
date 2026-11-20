@@ -661,6 +661,9 @@ this document, which is committed to git.**
 
 > `GEMINI_API_KEY` and `GROQ_API_KEY` are still present although the AI layer
 > migrated to NVIDIA. Dead credentials are worth revoking rather than leaving.
+>
+> **2026-11-02:** NVIDIA and Ollama were removed. `NVIDIA_*`, `OLLAMA_*` and
+> `AI_PROVIDER` are now dead; the AI variables are listed in `docs/ai-gateway.md`.
 
 ### To be added in P1
 

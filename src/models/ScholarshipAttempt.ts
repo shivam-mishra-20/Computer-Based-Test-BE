@@ -45,6 +45,8 @@ export interface IScholarshipAttempt extends Document {
   batchAssignedBy?: string; // Admin who assigned the batch
   questions: string[]; // Store which questions were in the test
   subjectQuestions: Record<string, string[]>; // Questions per subject
+  /** Bank `questions` came from; absent = the main database's class_N bank. */
+  questionSource?: 'legacy' | 'pipeline';
 
   // ── AGTS (Abhigyan Gurukul Test Series) ──────────────────────────────────
   // This collection is the test engine's attempt store and keeps its original
@@ -118,6 +120,10 @@ const ScholarshipAttemptSchema = new Schema(
     batchAssignedBy: { type: String, default: '' },
     questions: [String],
     subjectQuestions: { type: Map, of: [String], default: new Map() },
+    // The bank `questions` were drawn from — fixed when the attempt starts.
+    // Absent on every attempt made before the pipeline bank = the main
+    // database's class_N bank.
+    questionSource: { type: String, enum: ['legacy', 'pipeline'], required: false },
 
     program: { type: String, enum: ['agts', 'scholarship'], index: true },
     leadId: { type: Schema.Types.ObjectId, ref: 'Lead', index: true },

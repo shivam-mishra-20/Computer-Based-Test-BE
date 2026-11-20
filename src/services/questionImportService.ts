@@ -9,7 +9,7 @@ import { EnhancedQuestionData, saveValidatedQuestion } from './questionValidatio
 import { AnswerKeyError, findAnswerKeyIssues } from './questionAnswerKey';
 import { normalizeMathematicalExpressions } from './mathService';
 import { EnhancedPdfQuestionExtractor } from './enhancedPdfQuestionExtractor';
-import { extractQuestionsFromChunk, mapOllamaToExtracted } from './ollamaService';
+import { extractQuestionsFromChunk, mapChunkQuestionToExtracted } from './chunkQuestionExtractor';
 import { extractTextFromImage } from './aiService';
 import { runPdfEnhancerPipeline, runTextEnhancerPipeline } from './scriptsBridge';
 import { runBatch } from '../ai';
@@ -61,7 +61,7 @@ export class QuestionImportService {
     uploadedBy: Types.ObjectId,
     options: {
       subject?: string; topic?: string; class?: string; board?: string;
-      chapter?: string; section?: string; marks?: number; provider?: 'nvidia' | 'ollama';
+      chapter?: string; section?: string; marks?: number; provider?: string; // legacy (nvidia|ollama); ignored — the AI gateway routes every call
     } = {}
   ): Promise<any> {
     const fileStats = fs.statSync(filePath);
@@ -74,13 +74,26 @@ export class QuestionImportService {
       processingStarted: new Date(),
       heartbeatAt: new Date(),
       ocrProvider: 'pdf-parse',
-      processingModel: options.provider === 'nvidia'
-        ? `nvidia-${process.env.NVIDIA_MODEL_PRIMARY || 'nemotron-super-49b'}`
-        : 'ollama-qwen3:8b-enhanced',
+      processingModel: 'ai-gateway',
       uploadedBy,
     });
     await batch.save();
     progress.initProgress(batch._id);
+
+    // Persistent where AI queues run on Redis: the upload is staged and the
+    // import runs from the ai-document-import queue, so a restart no longer
+    // loses it (services/aiJobs/documentImportJobs). In-process otherwise.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const persistent = require('./aiJobs/documentImportJobs');
+    if (persistent.persistentImportsEnabled()) {
+      try {
+        const { existingBatch: _ignored, ...queuedOptions } = options as Record<string, unknown>;
+        if (await persistent.queueSmartImport({ batch, filePath, fileName, fileType, uploadedBy, options: queuedOptions })) return batch;
+      } catch (err) {
+        console.warn(`[Import] could not queue persistently (${err instanceof Error ? err.message : err}); running in-process`);
+      }
+    }
+
     // Liveness beat on the record, so a restart mid-import is reported as
     // interrupted instead of 'processing' forever (services/importBatchLiveness).
     const stopHeartbeat = startImportHeartbeat(batch._id);
@@ -114,7 +127,7 @@ export class QuestionImportService {
       section?: string;
       marks?: number;
       useEnhancedExtractor?: boolean;
-      provider?: 'nvidia' | 'ollama';
+      provider?: string; // legacy (nvidia|ollama); ignored — the AI gateway routes every call
       existingBatch?: any;
     } = {}
   ): Promise<ImportResult> {
@@ -124,11 +137,11 @@ export class QuestionImportService {
     const useEnhanced = options.useEnhancedExtractor !== false && fileType === 'pdf';
 
     if (useEnhanced) {
-      console.log(`[Import] Using ENHANCED PDF extractor (${options.provider === 'nvidia' ? 'NVIDIA cloud' : 'Ollama qwen3:8b'} + chunking + deduplication)`);
+      console.log(`[Import] Using ENHANCED PDF extractor (AI gateway + chunking + deduplication)`);
       return await this.importWithEnhancedExtractor(filePath, fileName, uploadedBy, options);
     }
 
-    const aiLabel = options.provider === 'nvidia' ? 'NVIDIA cloud' : 'Ollama qwen3:8b';
+    const aiLabel = 'AI gateway';
     console.log(`[Import] Using LEGACY extractor (${aiLabel})`);
 
     try {
@@ -145,9 +158,7 @@ export class QuestionImportService {
         status: 'processing',
         processingStarted: new Date(),
         ocrProvider: 'pdf-parse',
-        processingModel: options.provider === 'nvidia'
-          ? `nvidia-${process.env.NVIDIA_MODEL_PRIMARY || 'nemotron-super-49b'}`
-          : 'ollama-qwen3:8b',
+        processingModel: 'ai-gateway',
         uploadedBy
       });
       if (!options.existingBatch) await batch.save();
@@ -166,14 +177,14 @@ export class QuestionImportService {
         extractedText = result.text;
         totalPages = result.pages;
       } else {
-        // Image: OCR via NVIDIA vision (cloud) or Tesseract (local).
-        const useVision = options.provider === 'nvidia';
-        console.log(`[Import] OCR image via ${useVision ? 'NVIDIA vision (cloud)' : 'Tesseract (local)'}...`);
+        // Image: OCR via the AI gateway's vision route, Tesseract as the local fallback.
+        const useVision = true;
+        console.log('[Import] OCR image via AI gateway vision (Tesseract fallback)...');
         const imgBuffer = await fs.promises.readFile(filePath);
         const ocrText = await extractTextFromImage(imgBuffer, useVision);
         extractedText = ocrText && ocrText.trim() ? `\n\n=== PAGE 1 ===\n${ocrText}` : '';
         totalPages = 1;
-        batch.ocrProvider = useVision ? 'nvidia-vision' : 'tesseract';
+        batch.ocrProvider = 'ai-vision';
       }
 
       console.log(`[Import] Extracted ${extractedText.length} characters from ${totalPages} page(s)`);
@@ -204,7 +215,7 @@ export class QuestionImportService {
         questions = result.questions;
       } catch (enhErr) {
         console.warn('[Import] Enhancer pipeline failed, falling back to chunk structuring:', enhErr instanceof Error ? enhErr.message : enhErr);
-        questions = await this.structureQuestionsWithOllama(
+        questions = await this.structureQuestionsWithAI(
           extractedText,
           { subject: options.subject, topic: options.topic, provider: options.provider }
         );
@@ -300,7 +311,7 @@ export class QuestionImportService {
       section?: string;
       marks?: number;
       model?: string; // optional model override (provider-agnostic)
-      provider?: 'nvidia' | 'ollama';
+      provider?: string; // legacy (nvidia|ollama); ignored — the AI gateway routes every call
       existingBatch?: any;
     }
   ): Promise<ImportResult> {
@@ -319,9 +330,7 @@ export class QuestionImportService {
         status: 'processing',
         processingStarted: new Date(),
         ocrProvider: 'pdf-parse',
-        processingModel: options.provider === 'nvidia'
-          ? `nvidia-${process.env.NVIDIA_MODEL_PRIMARY || 'nemotron-super-49b'}`
-          : 'ollama-qwen3:8b-enhanced',
+        processingModel: 'ai-gateway',
         uploadedBy
       });
       if (!options.existingBatch) await batch.save();
@@ -330,7 +339,7 @@ export class QuestionImportService {
 
       progress.setStage(batchId, 'extracting');
       const pdfBuffer = await fs.promises.readFile(filePath);
-      const cacheKey = `${sha256(pdfBuffer)}:${options.provider || 'ollama'}`;
+      const cacheKey = `${sha256(pdfBuffer)}:gateway-v1`;
 
       let questions: any[];
       let structure: any;
@@ -348,7 +357,7 @@ export class QuestionImportService {
         progress.setProcessed(batchId, questions.length);
       } else {
         progress.setStage(batchId, 'parsing');
-        console.log(`[Enhanced Import] Deterministic split + parallel/batched per-question enhancement (${options.provider === 'nvidia' ? 'NVIDIA cloud' : 'Ollama local'})...`);
+        console.log(`[Enhanced Import] Deterministic split + parallel/batched per-question enhancement (AI gateway)...`);
         try {
           const result = await runPdfEnhancerPipeline(
             filePath,
@@ -508,12 +517,12 @@ export class QuestionImportService {
   }
 
   /**
-   * Structure extracted text into questions using local Ollama qwen3:8b.
+   * Structure extracted text into questions through the AI gateway.
    * Processes text in ~1200-char chunks sequentially (concurrency=1).
    */
-  private static async structureQuestionsWithOllama(
+  private static async structureQuestionsWithAI(
     extractedText: string,
-    options: { subject?: string; topic?: string; provider?: 'nvidia' | 'ollama' }
+    options: { subject?: string; topic?: string; provider?: string }
   ): Promise<ExtractedQuestion[]> {
     const CHUNK_CHARS = 1200;
     const allQuestions: ExtractedQuestion[] = [];
@@ -533,19 +542,19 @@ export class QuestionImportService {
     }
     if (buffer.trim()) chunks.push(buffer);
 
-    console.log(`[Ollama] Processing ${chunks.length} text chunks...`);
+    console.log(`[import-ai] Processing ${chunks.length} text chunks...`);
 
     let questionIndex = 0;
     for (let i = 0; i < chunks.length; i++) {
-      console.log(`[Ollama] Chunk ${i + 1}/${chunks.length} (${chunks[i].length} chars)...`);
-      const ollamaQuestions = await extractQuestionsFromChunk(chunks[i], {
+      console.log(`[import-ai] Chunk ${i + 1}/${chunks.length} (${chunks[i].length} chars)...`);
+      const chunkQuestions = await extractQuestionsFromChunk(chunks[i], {
         subject: options.subject,
         startPage: i + 1,
         provider: options.provider,
       });
 
-      const mapped = ollamaQuestions.map((q, idx) => {
-        const m = mapOllamaToExtracted(q, questionIndex + idx, i + 1);
+      const mapped = chunkQuestions.map((q, idx) => {
+        const m = mapChunkQuestionToExtracted(q, questionIndex + idx, i + 1);
         return {
           text: m.text,
           type: m.type,
@@ -559,11 +568,11 @@ export class QuestionImportService {
           needsReview: m.needsReview,
         } as ExtractedQuestion;
       });
-      questionIndex += ollamaQuestions.length;
+      questionIndex += chunkQuestions.length;
       allQuestions.push(...mapped);
     }
 
-    console.log(`[Ollama] Total questions extracted: ${allQuestions.length}`);
+    console.log(`[import-ai] Total questions extracted: ${allQuestions.length}`);
     return allQuestions;
   }
 
@@ -647,9 +656,9 @@ export class QuestionImportService {
 
 
 
-  // structureQuestionsWithVertexAI removed — use structureQuestionsWithOllama
+  // structureQuestionsWithVertexAI removed — use structureQuestionsWithAI
 
-  // parseTextBlockResponse removed — Ollama uses JSON mode
+  // parseTextBlockResponse removed — the gateway uses JSON mode
 
 
   /**

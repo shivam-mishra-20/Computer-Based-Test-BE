@@ -1,5 +1,11 @@
 /**
- * AI Enhancer — Ollama Qwen3:8b (local) + Google Gemini (cloud)
+ * AI Enhancer — per-question enhancement through the AI gateway.
+ *
+ * The model call is INJECTED: in the server (scriptsBridge) it is the gateway's
+ * ai.chat, so every call is allowlisted, rate-limited and metered. In the
+ * standalone automation runner (a child process) it is a small HTTP client
+ * whose provider, model and key the server resolved from the same allowlist
+ * and passed in AI_RUNNER_* env. Ollama and NVIDIA were removed 2026-10-31.
  *
  * Two prompt strategies:
  *   1. STRUCTURED (preferred): when input chunks have blockType set by the
@@ -14,17 +20,65 @@
  * pipeline. Questions are text-only. Graphical content will be added manually.
  */
 
-const { Ollama } = require('ollama');
 const { normalizeLatex } = require('./latex-normalizer');
 const { stripSolutionContent, shouldImport } = require('./content-classifier');
 const { buildEmbeddedText } = require('./sub-question-grouper');
 const { passesQualityGate } = require('./quality-score');
 
-const OLLAMA_HOST = process.env.OLLAMA_HOST || 'http://localhost:11434';
-const MODEL       = process.env.AI_ENHANCER_MODEL || 'qwen3:8b';
 const CHUNK_SIZE  = parseInt(process.env.AI_ENHANCER_CHUNK_SIZE || '1200', 10);
 
-const ollama = new Ollama({ host: OLLAMA_HOST });
+/**
+ * Model call for the child-process runner. The server resolved an approved,
+ * zero-cost route and passed only that: base URL, model id, key and the
+ * provider policy body (OpenRouter's zero-price / no-data-collection pins).
+ */
+function createRunnerCompletion() {
+  const baseURL = process.env.AI_RUNNER_BASE_URL;
+  const model = process.env.AI_RUNNER_MODEL;
+  const apiKey = process.env.AI_RUNNER_API_KEY;
+  let extra = {};
+  try { extra = JSON.parse(process.env.AI_RUNNER_EXTRA_BODY || '{}'); } catch { extra = {}; }
+  return async function complete(prompt) {
+    if (!baseURL || !model || !apiKey) {
+      const err = new Error('AI runner is not configured (no approved AI route was passed by the server)');
+      err.permanent = true;
+      throw err;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), parseInt(process.env.AI_RUNNER_TIMEOUT_MS || '60000', 10));
+    try {
+      const res = await fetch(`${baseURL.replace(/\/$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0,
+          max_tokens: parseInt(process.env.AI_RUNNER_MAX_TOKENS || '3072', 10),
+          response_format: { type: 'json_object' },
+          ...extra,
+        }),
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        const err = new Error(`AI provider answered ${res.status}`);
+        // Retired model / rejected key / paid route: asking again cannot help.
+        err.permanent = [401, 402, 403, 404, 410].includes(res.status);
+        throw err;
+      }
+      const data = JSON.parse(text);
+      if (Number(data?.usage?.cost) > 0) {
+        const err = new Error('AI provider reported a non-zero cost; stopping');
+        err.permanent = true;
+        throw err;
+      }
+      return String(data?.choices?.[0]?.message?.content || '');
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
 
 // LLMs emit LaTeX with single backslashes inside JSON ("\frac"); JSON.parse then
 // mangles them (\f/\t/\b/\n are valid escapes). Double lone command backslashes
@@ -110,11 +164,16 @@ CHEMISTRY / PHYSICS (preserve notation EXACTLY):
 // ─────────────────────────────────────────────────────────────────────────────
 
 class AIEnhancer {
-  constructor() {
-    this.model = MODEL;
-    // Local Ollama: sequential, single-question calls (GPU/VRAM-safe).
-    this.maxConcurrency = 1;
-    this.maxBatchSize = 1;
+  /** @param {{ complete?: (prompt: string) => Promise<string>, label?: string }} [opts] */
+  constructor(opts = {}) {
+    this.complete = opts.complete || createRunnerCompletion();
+    this.label = opts.label || process.env.AI_RUNNER_MODEL || 'ai-gateway';
+    // Free-tier quotas are small (Groq: ~8k tokens/min per model), so fan-out
+    // is modest by default; the gateway's shared limiter is the real bound.
+    this.maxConcurrency = Math.max(1, parseInt(process.env.AI_ENHANCER_CONCURRENCY || '2', 10));
+    this.maxBatchSize = Math.max(1, parseInt(process.env.AI_ENHANCER_BATCH_SIZE || '4', 10));
+    /** Set once a permanent failure is seen: no further calls are made. */
+    this._halted = null;
     this.maxRetries = parseInt(process.env.AI_ENHANCER_MAX_RETRIES || '2', 10);
   }
 
@@ -215,26 +274,16 @@ ${inputText}
 JSON:`;
   }
 
-  // ── Raw model call (Ollama) — returns the raw JSON string ───────────────────
+  // ── Raw model call — returns the raw JSON string ('' on failure) ──────────
 
   async _callRaw(promptText) {
+    if (this._halted) return '';
     try {
-      const response = await ollama.generate({
-        model:   this.model,
-        prompt:  promptText,
-        format:  'json',
-        stream:  false,
-        options: {
-          temperature:    0,
-          num_ctx:        4096,
-          num_predict:    parseInt(process.env.AI_ENHANCER_NUM_PREDICT || '3072', 10),
-          top_p:          0.9,
-          repeat_penalty: 1.1,
-        },
-      });
-      return String(response.response || '').trim();
+      return stripThink(await this.complete(promptText));
     } catch (error) {
-      console.error('[AIEnhancer] Ollama error:', error.message);
+      const permanent = error && (error.permanent || ['MODEL_RETIRED', 'MODEL_NOT_FOUND', 'INVALID_API_KEY', 'PAID_MODEL_BLOCKED', 'QUOTA_EXHAUSTED', 'UNSUPPORTED_CAPABILITY'].includes(error.code));
+      if (permanent) this._halted = error;
+      console.error(`[AIEnhancer] AI error${permanent ? ' (stopping: permanent)' : ''}:`, error && error.message);
       return '';
     }
   }
@@ -553,6 +602,7 @@ JSON:`;
   // Retry a raw call until non-empty or retries exhausted.
   async _callRawRetry(callRaw, prompt) {
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (this._halted) return '';
       const raw = await callRaw(prompt);
       if (raw && raw.trim()) return raw;
       if (attempt < this.maxRetries) await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
@@ -624,7 +674,7 @@ JSON:`;
   // ── Main enhancer ───────────────────────────────────────────────────────────
 
   async enhanceQuestions(rawQuestions, bookMetadata, opts = {}) {
-    return this._enhance(rawQuestions, bookMetadata, (p) => this._callRaw(p), `[AIEnhancer] Ollama ${this.model}`, opts);
+    return this._enhance(rawQuestions, bookMetadata, (p) => this._callRaw(p), `[AIEnhancer] ${this.label}`, opts);
   }
 
   /**
@@ -750,7 +800,7 @@ JSON:`;
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Strip nemotron/qwen <think>…</think> reasoning traces before JSON parsing.
+// Strip reasoning-model <think>…</think> traces before JSON parsing.
 function stripThink(s) {
   return String(s || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
@@ -758,79 +808,14 @@ function stripThink(s) {
     .trim();
 }
 
-class NvidiaEnhancer extends AIEnhancer {
-  constructor() {
-    super();
-    const OpenAI = require('openai');
-    const apiKey = process.env.NVIDIA_API_KEY;
-    if (!apiKey) throw new Error('[NvidiaEnhancer] NVIDIA_API_KEY env var is required');
-    this.client = new OpenAI({
-      apiKey,
-      baseURL: process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1',
-    });
-    // FAST model by default. Stem fidelity is NOT at risk from the model on
-    // the image/OCR path: the question text is taken verbatim from the source
-    // block (see stemFromSource / _verbatim), so the LLM only classifies +
-    // extracts options — fast work the small model does well. The quality
-    // model is far more faithful but the shared NVIDIA tier serializes
-    // requests (~45s/question), which is too slow. Override with
-    // AI_ENHANCER_MODEL_NVIDIA for the quality model if you accept the latency.
-    this.nvModel   = process.env.AI_ENHANCER_MODEL_NVIDIA
-      || process.env.NVIDIA_MODEL_FAST
-      || process.env.NVIDIA_MODEL_PRIMARY
-      || 'nvidia/nvidia-nemotron-nano-9b-v2';
-    this.reasoning = (process.env.NVIDIA_REASONING || 'off').toLowerCase() === 'on' ? 'on' : 'off';
-    this.maxTokens = parseInt(process.env.NVIDIA_MAX_TOKENS || '4096', 10);
-    // Cloud: safe to fan out concurrent requests and batch questions per call.
-    this.maxConcurrency = Math.max(1, parseInt(process.env.AI_ENHANCER_CONCURRENCY || '6', 10));
-    this.maxBatchSize   = Math.max(1, parseInt(process.env.AI_ENHANCER_BATCH_SIZE || '4', 10));
-  }
-
-  // Raw streamed call — returns the raw text (streaming avoids undici's 300s
-  // headersTimeout on slow generations).
-  async _callRaw(promptText) {
-    try {
-      // Model-appropriate reasoning toggle: nemotron-nano v2 uses /no_think;
-      // "detailed thinking off" is a NO-OP for it (observed live: thousands of
-      // hidden <think> tokens → an 87s call for 5 questions).
-      const reasoningDirective = /nemotron-nano|nano-9b|nano-12b/i.test(this.nvModel)
-        ? (this.reasoning === 'on' ? '/think' : '/no_think')
-        : `detailed thinking ${this.reasoning}`;
-      const stream = await this.client.chat.completions.create({
-        model: this.nvModel,
-        messages: [
-          { role: 'system', content: reasoningDirective },
-          { role: 'user', content: promptText },
-        ],
-        temperature: 0,
-        top_p: 0.95,
-        max_tokens: this.maxTokens,
-        stream: true,
-      });
-      let content = '';
-      for await (const chunk of stream) {
-        const d = chunk?.choices?.[0]?.delta?.content;
-        if (d) content += d;
-      }
-      return stripThink(content);
-    } catch (error) {
-      console.error('[NvidiaEnhancer] NVIDIA error:', error.message);
-      return '';
-    }
-  }
-
-  async enhanceQuestions(rawQuestions, bookMetadata, opts = {}) {
-    return this._enhance(rawQuestions, bookMetadata, (p) => this._callRaw(p), `[NvidiaEnhancer] ${this.nvModel}`, opts);
-  }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 
-function createEnhancer(provider) {
-  const p = String(provider || '').toLowerCase();
-  // 'gemini' kept as a legacy alias so old configs route to NVIDIA, not crash.
-  if (p === 'nvidia' || p === 'gemini') return new NvidiaEnhancer();
-  return new AIEnhancer(); // 'ollama' / local (default)
+/**
+ * `provider` is legacy ('nvidia' | 'ollama' | 'gemini') and ignored; it stays
+ * in the signature so existing callers keep working.
+ */
+function createEnhancer(_provider, opts = {}) {
+  return new AIEnhancer(opts);
 }
 
-module.exports = { AIEnhancer, NvidiaEnhancer, createEnhancer };
+module.exports = { AIEnhancer, createEnhancer };

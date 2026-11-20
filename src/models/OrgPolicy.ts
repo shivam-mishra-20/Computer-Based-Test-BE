@@ -83,6 +83,26 @@ export interface ILocalePolicy {
   language?: string;
 }
 
+/**
+ * AI rules an institute sets for itself, on top of its plan. The plan's `ai`
+ * module and monthly allowance are the ceiling; this can only switch things
+ * OFF or delay them, never grant more. Absent = every AI feature the plan
+ * includes is on, and parent summaries are previewed, not sent.
+ */
+export interface IAiPolicy {
+  /** AI feature keys (grading, doubt_tutor, explanations, …) this institute turned off. */
+  disabledFeatures?: string[];
+  parentSummary?: {
+    /** Generate weekly summaries at all (preview only until autoDeliver). */
+    enabled?: boolean;
+    /** Send them to parents automatically after generation. Off until an admin has previewed. */
+    autoDeliver?: boolean;
+    /** 0 = Sunday … 6 = Saturday, institute local time. */
+    dayOfWeek?: number;
+    hour?: number;
+  };
+}
+
 export interface IOrgPolicy extends Document {
   orgId: string;
   branchId?: string | null;
@@ -92,6 +112,7 @@ export interface IOrgPolicy extends Document {
   leave?: ILeavePolicy;
   batch?: IBatchPolicy;
   locale?: ILocalePolicy;
+  ai?: IAiPolicy;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -151,6 +172,18 @@ const orgPolicySchema = new Schema<IOrgPolicy>(
     },
     locale: {
       type: { timezone: String, currency: String, language: String },
+      required: false,
+      _id: false,
+    },
+    ai: {
+      type: {
+        disabledFeatures: [String],
+        parentSummary: {
+          type: { enabled: Boolean, autoDeliver: Boolean, dayOfWeek: Number, hour: Number },
+          required: false,
+          _id: false,
+        },
+      },
       required: false,
       _id: false,
     },

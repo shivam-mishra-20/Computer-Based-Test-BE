@@ -8,7 +8,7 @@
 // still take precedence over .env, as before.
 import 'dotenv/config';
 
-// AI uses NVIDIA (cloud) / Ollama (local) — no Google Cloud credentials needed.
+// AI runs through the gateway in src/ai (Groq / OpenRouter allowlist) — no Google Cloud credentials needed.
 
 // ── Fail fast on a missing/weak JWT secret ──────────────────────────────────
 // Auth tokens are signed with JWT_SECRET; a missing or trivially short secret
@@ -111,6 +111,9 @@ verifyTenantPluginApplied();
 
 const PORT = parseInt(process.env.PORT || '5000', 10);
 const WORKER_ID = process.env.WORKER_ID || process.pid;
+// Loaded only after tenancy registration/model bootstrap has completed.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { workerRole, startManagedWorkers, stopManagedWorkers } = require('./workers/workerLifecycle') as typeof import('./workers/workerLifecycle');
 
 /**
  * The platform runtime is forked once per serving process. Only the one forked
@@ -119,6 +122,8 @@ const WORKER_ID = process.env.WORKER_ID || process.pid;
  * is false, which would otherwise make every one of them "the" instance.
  */
 function isRealmSingleton(): boolean {
+  const instance = process.env.NODE_APP_INSTANCE ?? process.env.INSTANCE_ID;
+  if (instance !== undefined && instance !== '') return instance === '0';
   return process.env.REALM_INSTANCE_PRIMARY !== 'false';
 }
 
@@ -169,6 +174,7 @@ function cronSkipReason(): string | null {
  * multiply queue concurrency. Set PPT_WORKER_EMBEDDED=false to opt out and
  * run `npm run start:worker:ppt` as its own process instead. */
 function shouldRunEmbeddedPptWorker(): boolean {
+  if (workerRole() === 'api') return false;
   if (process.env.PPT_WORKER_EMBEDDED === 'false') return false;
   if (!isRealmSingleton()) return false;
   return isClusterLeader();
@@ -189,6 +195,7 @@ function shouldRunEmbeddedPptWorker(): boolean {
  * one click does not become four uploads to EAS.
  */
 function shouldRunEmbeddedAppBuildWorker(): boolean {
+  if (workerRole() === 'api') return false;
   // Mobile app builds belong to organizations: the platform realm only. The
   // existing system's database has no build jobs, and its process must not
   // take builds off a queue it does not own.
@@ -254,18 +261,25 @@ connectDB().then(async () => {
     // Subscriptions belong to organizations: the platform runtime only.
     const { SubscriptionLifecycleCron } = require('./services/SubscriptionLifecycleCron');
     if (SubscriptionLifecycleCron.shouldRun()) SubscriptionLifecycleCron.init();
+    require('./services/aiHealth').scheduleAiHealthChecks();
+    require('./services/parentSummary/parentSummaryService').scheduleParentSummaries();
     console.log(`✅ [Worker ${WORKER_ID}] Cron jobs initialized`);
   } else {
     console.log(`ℹ️ [Worker ${WORKER_ID}] Skipping cron initialization: ${cronSkipped}`);
   }
 
   if (shouldRunEmbeddedPptWorker()) {
-    const { startPptPipelineWorker } = require('./workers/pptWorkerCore');
-    startPptPipelineWorker();
     console.log(
-      `✅ [Worker ${WORKER_ID}] Embedded AI PPT worker started (set PPT_WORKER_EMBEDDED=false to run it separately)`,
+      `ℹ️ [Worker ${WORKER_ID}] Embedded AI PPT worker requested (lifecycle manager will start it)`,
     );
   }
+
+  startManagedWorkers({
+    startPpt: shouldRunEmbeddedPptWorker(),
+    // App-build startup remains host-gated immediately below.
+    startAppBuild: false,
+  });
+  require('./services/aiHealth').logAiConfigAtBoot();
 
   // Only a host that can build takes builds: the queue lives in Redis, and
   // every server sharing that Redis would otherwise compete for each build and
@@ -371,10 +385,9 @@ const shutdown = async (signal: string) => {
   // Stop the embedded PPT worker (no-op when not started) so in-flight jobs
   // release their locks cleanly instead of stalling.
   try {
-    const { stopPptPipelineWorker } = require('./workers/pptWorkerCore');
-    await stopPptPipelineWorker();
-    const { stopAppBuildWorker } = require('./workers/appBuildWorkerCore');
-    await stopAppBuildWorker();
+    await stopManagedWorkers();
+    const { closeBullmqQueues } = require('./queues/pptPipelineQueue');
+    await closeBullmqQueues();
   } catch {
     /* best-effort */
   }
@@ -437,4 +450,3 @@ process.on('uncaughtException', (error) => {
   console.error(error?.stack);
   process.exit(1);
 });
-

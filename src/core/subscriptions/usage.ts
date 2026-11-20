@@ -314,6 +314,8 @@ export async function withCapacity<T>(input: CapacityInput<T>): Promise<T> {
 
 export interface Reservation {
   id: string;
+  /** True when an earlier reservation with the same idempotency key was returned. */
+  deduplicated?: boolean;
 }
 
 /**
@@ -327,24 +329,46 @@ export async function reserveMetered(input: {
   actor?: { id?: string; role?: string };
   metadata?: Record<string, unknown>;
   now?: Date;
+  /** Same key → same reservation, never a second unit (see UsageRecord.idempotencyKey). */
+  idempotencyKey?: string;
 }): Promise<Reservation | null> {
   const { orgId, resource } = input;
   if (!orgId || !mongoose.Types.ObjectId.isValid(orgId)) return null;
   const now = input.now ?? new Date();
   const { UsageRecord } = models();
-  const write = async () => {
-    const doc = await unscoped('reserve', () =>
-      UsageRecord.create({
-        orgId,
-        meter: resource,
-        value: 1,
-        periodStart: monthStart(now),
-        kind: 'reservation',
-        actor: input.actor,
-        metadata: input.metadata,
-      }),
+  const key = input.idempotencyKey ? String(input.idempotencyKey).slice(0, 200) : undefined;
+  const existing = async (): Promise<Reservation | null> => {
+    if (!key) return null;
+    const row = await unscoped('reserve-idempotent', () =>
+      UsageRecord.findOne({ orgId, meter: resource, kind: 'reservation', idempotencyKey: key }).select('_id').lean(),
     );
-    return { id: String((doc as { _id: unknown })._id) };
+    return row ? { id: String((row as { _id: unknown })._id), deduplicated: true } : null;
+  };
+  const prior = await existing();
+  if (prior) return prior;
+  const write = async (): Promise<Reservation> => {
+    try {
+      const doc = await unscoped('reserve', () =>
+        UsageRecord.create({
+          orgId,
+          meter: resource,
+          value: 1,
+          periodStart: monthStart(now),
+          kind: 'reservation',
+          actor: input.actor,
+          metadata: input.metadata,
+          ...(key ? { idempotencyKey: key } : {}),
+        }),
+      );
+      return { id: String((doc as { _id: unknown })._id) };
+    } catch (error) {
+      // Two concurrent reservations with one key: the index let one through.
+      if (key && isDuplicateKey(error)) {
+        const winner = await existing();
+        if (winner) return winner;
+      }
+      throw error;
+    }
   };
 
   const limit = await limitOf(orgId, resource);
@@ -461,13 +485,16 @@ export function meterRequest(resource: MeteredResource) {
     if (!orgId) return next();
     const user = (req as Request & { user?: { id?: string; role?: string } }).user;
     try {
+      // A client retry carrying the same Idempotency-Key is not charged again.
+      const idemHeader = String(req.get?.('Idempotency-Key') || '').trim();
       const reservation = await reserveMetered({
         orgId,
         resource,
         actor: { id: user?.id, role: user?.role },
         metadata: { method: req.method, path: String(req.originalUrl || req.url).split('?')[0] },
+        idempotencyKey: idemHeader ? `req:${user?.id || 'anon'}:${idemHeader}` : undefined,
       });
-      if (reservation) {
+      if (reservation && !reservation.deduplicated) {
         (req as unknown as Record<symbol, string>)[RESERVATION] = reservation.id;
         res.on('finish', () => {
           if (res.statusCode >= 400) {

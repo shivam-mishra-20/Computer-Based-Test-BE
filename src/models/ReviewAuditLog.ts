@@ -28,7 +28,10 @@ export type ReviewAuditAction =
   | 'bulk_recompute'
   | 'bulk_approve_subjective'
   | 'attempt_deleted'
-  | 'dedupe';
+  | 'dedupe'
+  | 'ai_grading_decision'
+  | 'ai_regrade_requested'
+  | 'publish_blocked_pending_review';
 
 export interface IReviewAuditLog extends Document {
   examId: Types.ObjectId;

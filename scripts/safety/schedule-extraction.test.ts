@@ -512,10 +512,13 @@ async function main() {
   // checked against the route SOURCE. The dedup key especially: omitting
   // `batch` from it here is exactly what made this suite report a missing
   // "9th JEE" entry that the route does in fact produce.
-  const routeSrc = readFileSync(
-    join(process.cwd(), 'src', 'routes', 'api', 'scheduleRoutes.ts'),
-    'utf8',
-  );
+  // The extraction pipeline moved, unchanged, from the route into
+  // services/schedule/scheduleExtractionService.ts (2026-11-03) so the
+  // synchronous route and the background job run the same code: both files
+  // together are "the route" these checks read.
+  const routeSrc =
+    readFileSync(join(process.cwd(), 'src', 'routes', 'api', 'scheduleRoutes.ts'), 'utf8') +
+    readFileSync(join(process.cwd(), 'src', 'services', 'schedule', 'scheduleExtractionService.ts'), 'utf8');
   const has = (needle: string) => routeSrc.includes(needle);
 
   check(
@@ -543,7 +546,8 @@ async function main() {
   );
   check(
     'the route sends the prepared full frame',
-    has('prepareScheduleImageForVision(req.file.buffer)'),
+    // The route hands the upload's own buffer to the service, which prepares it.
+    has('buffer: req.file.buffer') && has('prepareScheduleImageForVision(input.buffer)'),
   );
   check(
     'the route logs the image measurements',
