@@ -9,6 +9,7 @@ import {
   getChapterWiseAnalysis,
   listUserPracticeTests,
   getPresets,
+  isCompletedAttemptStatus,
   CreatePracticeTestRequest,
 } from '../../services/practiceTestService';
 import { getAttemptView, saveAnswer, markForReview, submitAttempt } from '../../services/attemptService';
@@ -278,7 +279,7 @@ router.get('/:id/result', authMiddleware, requireRole('student'), async (req: Re
       return res.status(404).json({ message: 'Attempt not found' });
     }
 
-    if (attempt.status !== 'submitted' && attempt.status !== 'auto-submitted') {
+    if (!isCompletedAttemptStatus(attempt.status)) {
       return res.status(400).json({ message: 'Test not yet completed' });
     }
 

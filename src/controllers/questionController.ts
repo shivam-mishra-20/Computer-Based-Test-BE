@@ -10,6 +10,11 @@ import {
   type AnswerKeyFields,
   type AnswerKeyIssue,
 } from '../services/questionAnswerKey';
+import {
+  wantsSharedBank,
+  withSharedFilters,
+  withSharedPage,
+} from '../services/questionBank/sharedBank';
 
 /**
  * Fields of a class-bank update that can change a question's answer key. An
@@ -217,7 +222,7 @@ export const getClassQuestionsCtrl = async (req: Request, res: Response) => {
     const skip = (pageNum - 1) * limitNum;
 
     // Fetch questions
-    const [questions, total] = await Promise.all([
+    const [ownQuestions, ownTotal] = await Promise.all([
       ClassQuestionModel.find(filter)
         .limit(limitNum)
         .skip(skip)
@@ -225,6 +230,12 @@ export const getClassQuestionsCtrl = async (req: Request, res: Response) => {
         .lean(),
       ClassQuestionModel.countDocuments(filter)
     ]);
+
+    // Pickers that ask (`withShared=1`) also get the shared question bank,
+    // after the institute's own questions. Management screens do not ask.
+    const { items: questions, total } = wantsSharedBank(req.query as Record<string, unknown>)
+      ? await withSharedPage(className, req.query as Record<string, unknown>, { items: ownQuestions, total: ownTotal, skip, limit: limitNum })
+      : { items: ownQuestions, total: ownTotal };
 
     return res.status(200).json({
       success: true,
@@ -302,19 +313,23 @@ export const getClassQuestionFiltersCtrl = async (req: Request, res: Response) =
       ClassQuestionModel.distinct('pyqExam', pyqFilter),
     ]);
 
+    const own = {
+      subjects: subjects.filter(Boolean).sort(),
+      chapters: chapters.filter(Boolean).sort(),
+      topics: topics.filter(Boolean).sort(),
+      sections: sections.filter(Boolean).sort(),
+      boards: boards.filter(Boolean).sort(),
+      sources: sources.filter(Boolean).sort(),
+      types: types.filter(Boolean).sort(),
+      pyqYears: (pyqYears as number[]).filter(Boolean).sort((a, b) => b - a),
+      pyqExams: pyqExams.filter(Boolean).sort(),
+    };
     return res.status(200).json({
       success: true,
-      data: {
-        subjects: subjects.filter(Boolean).sort(),
-        chapters: chapters.filter(Boolean).sort(),
-        topics: topics.filter(Boolean).sort(),
-        sections: sections.filter(Boolean).sort(),
-        boards: boards.filter(Boolean).sort(),
-        sources: sources.filter(Boolean).sort(),
-        types: types.filter(Boolean).sort(),
-        pyqYears: (pyqYears as number[]).filter(Boolean).sort((a, b) => b - a),
-        pyqExams: pyqExams.filter(Boolean).sort(),
-      }
+      // Pickers that ask (`withShared=1`) also get the shared bank's values.
+      data: wantsSharedBank(req.query as Record<string, unknown>)
+        ? await withSharedFilters(className, req.query as Record<string, unknown>, own)
+        : own,
     });
   } catch (error) {
     console.error('[Get Class Question Filters] Error:', error);

@@ -1,10 +1,16 @@
 import mongoose, { Types } from 'mongoose';
-import Question, { IQuestion, Difficulty } from '../models/Question';
+import type { IQuestion, Difficulty } from '../models/Question';
 import PracticeTest, { IPracticeTest, IFilters, IDuration, IMarkingScheme } from '../models/PracticeTest';
 import Attempt, { IAnswerItem } from '../models/Attempt';
 import User from '../models/User';
 import { shuffleArray } from '../utils/exam';
 import { tenantScope } from '../core/tenancy';
+import {
+  findPipelineQuestionsByIds,
+  pipelineBankEnabled,
+  pipelinePracticeMeta,
+  samplePipelinePractice,
+} from './questionBank/pipelineBank';
 
 /**
  * Get the question collection for a specific class level
@@ -14,6 +20,45 @@ function getClassQuestionCollection(classLevel: string) {
   // Convert class level to collection name format (e.g., "Class 11" -> "class_11")
   const normalized = classLevel.toLowerCase().replace(/\s+/g, '_');
   return mongoose.connection.collection(normalized);
+}
+
+/**
+ * A practice test's questions, from the bank they were drawn from.
+ *
+ * New practice tests draw from the question pipeline bank (`questionSource:
+ * 'pipeline'`, existing realm). Tests made before keep resolving from the main
+ * database's class collection — the only place the older bank is still read
+ * for practice. Every reader (attempt view, submit, AI grading, insights,
+ * analysis) goes through here. Returns plain objects.
+ */
+export async function loadPracticeQuestionDocs(practiceTest: {
+  classLevel?: string;
+  questionIds: unknown[];
+  questionSource?: string;
+}): Promise<any[]> {
+  const ids = (practiceTest.questionIds || []).map((id: any) => new Types.ObjectId(String(id)));
+  if (ids.length === 0) return [];
+  if (practiceTest.questionSource === 'pipeline') {
+    return findPipelineQuestionsByIds(practiceTest.classLevel, ids, { lean: true });
+  }
+  const collection = getClassQuestionCollection(practiceTest.classLevel || 'class_11');
+  // RAW driver: explicitly tenant-scoped (the per-class collections are shared).
+  return collection.find({ _id: { $in: ids }, ...tenantScope() }).toArray();
+}
+
+/**
+ * A finished attempt. Submitting a practice test whose answers are all
+ * auto-graded marks it 'graded' straight away, so 'graded' is finished too —
+ * checking only 'submitted'/'auto-submitted' reported every such test as
+ * "not yet completed".
+ */
+export function isCompletedAttemptStatus(status: unknown): boolean {
+  return status === 'submitted' || status === 'auto-submitted' || status === 'graded';
+}
+
+/** True when new practice tests draw from the question pipeline bank. */
+function practiceFromPipeline(): boolean {
+  return pipelineBankEnabled();
 }
 
 /**
@@ -102,6 +147,8 @@ export interface ChapterPerformance {
 export async function getAvailableMeta(userId: string): Promise<PracticeTestMeta> {
   // Get user's class level
   const classLevel = await getUserClassLevel(userId);
+  // The question pipeline bank: objective, auto-gradable questions only.
+  if (practiceFromPipeline()) return pipelinePracticeMeta(classLevel);
   const collection = getClassQuestionCollection(classLevel);
   
   // Filter for active questions (include undefined isActive as active).
@@ -201,6 +248,7 @@ async function sampleQuestions(
 ): Promise<{ questions: Types.ObjectId[]; warning?: string }> {
   const { subjects, chapters, difficulty } = filters;
   const collection = getClassQuestionCollection(classLevel);
+  const fromPipeline = practiceFromPipeline();
 
   // Calculate target counts per difficulty
   const easyCount = Math.round((targetCount * difficulty.easy) / 100);
@@ -213,6 +261,16 @@ async function sampleQuestions(
     count: number
   ): Promise<Types.ObjectId[]> => {
     if (count <= 0) return [];
+
+    if (fromPipeline) {
+      const sampled = await samplePipelinePractice(classLevel, {
+        subjects,
+        chapters: chapters || [],
+        difficulty: diff,
+        size: count,
+      });
+      return sampled.map((r) => new Types.ObjectId(String(r._id)));
+    }
 
     // Use top-level fields: subject, chapter, difficulty
     const matchStage: any = {
@@ -327,6 +385,7 @@ export async function createPracticeTest(
     preset,
     status: 'created',
     insufficientQuestionsWarning: warning,
+    ...(practiceFromPipeline() ? { questionSource: 'pipeline' } : {}),
   });
 
   return practiceTest;
@@ -350,15 +409,14 @@ export async function getPracticeTestView(
     throw new Error('Unauthorized');
   }
 
-  // Load questions
-  const questionDocs = await Question.find({
-    _id: { $in: practiceTest.questionIds },
-  });
+  // Load questions from the bank the test was drawn from. (This used to read
+  // the general `Question` collection, which practice questions are never in.)
+  const questionDocs = await loadPracticeQuestionDocs(practiceTest);
 
   // Build question map (hide correct answers for non-submitted tests)
   const questions: Record<string, IQuestion> = {};
   for (const q of questionDocs) {
-    const sanitized = q.toObject();
+    const sanitized: any = { ...q };
     // Remove correct answer indicators for active tests
     if (practiceTest.status !== 'completed') {
       if (sanitized.options) {
@@ -372,6 +430,10 @@ export async function getPracticeTestView(
       delete sanitized.assertionIsTrue;
       delete sanitized.reasonIsTrue;
       delete sanitized.reasonExplainsAssertion;
+      delete sanitized.officialAnswer;
+      delete sanitized.answerPoints;
+      delete sanitized.pyqAnswerKeySource;
+      delete sanitized.explanation;
     }
     questions[String(q._id)] = sanitized;
   }
@@ -401,7 +463,7 @@ export async function startPracticeTestAttempt(
   });
 
   if (attempt) {
-    if (attempt.status === 'submitted' || attempt.status === 'auto-submitted') {
+    if (isCompletedAttemptStatus(attempt.status)) {
       throw new Error('You have already completed this practice test');
     }
     return attempt;
@@ -454,14 +516,13 @@ export async function getChapterWiseAnalysis(
     userId: new Types.ObjectId(userId),
   });
 
-  if (!attempt || (attempt.status !== 'submitted' && attempt.status !== 'auto-submitted')) {
+  if (!attempt || !isCompletedAttemptStatus(attempt.status)) {
     throw new Error('Test not yet completed');
   }
 
-  // Load questions with their chapter info
-  const questions = await Question.find({
-    _id: { $in: practiceTest.questionIds },
-  });
+  // Load questions with their chapter info (from the test's own bank; the
+  // general `Question` collection never held practice questions).
+  const questions = await loadPracticeQuestionDocs(practiceTest);
 
   // Build answer map
   const answerMap = new Map<string, IAnswerItem>();

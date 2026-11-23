@@ -29,6 +29,27 @@ import {
 const router = Router();
 router.use(authMiddleware);
 
+/**
+ * The AI tutor was removed from both apps (the institute's app and the
+ * platform app) on 2026-11-21. Phones still on an older build show its
+ * buttons until they update, so every realm refuses NEW tutor work here:
+ * asking for hints, regenerating, and approving/editing a pending draft into
+ * the chat. Reads are untouched, and past tutor replies stay in the chat as
+ * ordinary teacher messages. `DOUBT_TUTOR=on` restores it (the platform's
+ * per-institute OrgPolicy doubt_tutor switch then applies again as before).
+ */
+function tutorRetired(): boolean {
+  return String(process.env.DOUBT_TUTOR || '').trim().toLowerCase() !== 'on';
+}
+
+function refuseRetired(res: Response) {
+  return res.status(410).json({
+    success: false,
+    code: 'DOUBT_TUTOR_OFF',
+    message: 'The AI tutor is not available. Your teacher will reply to your doubt.',
+  });
+}
+
 function viewerOf(req: Request): (DoubtViewer & { name?: string }) | null {
   const u = (req as any).user;
   const id = (u?._id || u?.id)?.toString();
@@ -71,6 +92,7 @@ function staffDraft(d: any) {
 }
 
 router.post('/doubts/:doubtId/request', aiLimiter, async (req, res) => {
+  if (tutorRetired()) return refuseRetired(res);
   try {
     const viewer = viewerOf(req);
     if (!viewer) return res.status(403).json({ success: false, message: 'Access denied' });
@@ -117,6 +139,7 @@ router.get('/queue', async (req, res) => {
 });
 
 router.post('/drafts/:draftId/decision', async (req, res) => {
+  if (tutorRetired()) return refuseRetired(res);
   try {
     const viewer = viewerOf(req);
     if (!viewer || viewer.role === 'student') return res.status(403).json({ success: false, message: 'Only teachers review tutor replies.' });
@@ -138,6 +161,7 @@ router.post('/drafts/:draftId/decision', async (req, res) => {
 });
 
 router.post('/drafts/:draftId/regenerate', aiLimiter, async (req, res) => {
+  if (tutorRetired()) return refuseRetired(res);
   try {
     const viewer = viewerOf(req);
     if (!viewer || viewer.role === 'student') return res.status(403).json({ success: false, message: 'Only teachers can ask for a new draft.' });

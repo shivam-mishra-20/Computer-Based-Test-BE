@@ -1,5 +1,6 @@
 import mongoose, { Schema, Types, type Connection, type Model } from 'mongoose';
 import { databaseNameOf, serviceRealm } from '../../core/realm/realm';
+import { isLegacyDatabase } from '../../core/tenancy/dataSource';
 
 /**
  * The question pipeline bank — `QUESTION_DATABASE_URI` (database
@@ -18,9 +19,12 @@ import { databaseNameOf, serviceRealm } from '../../core/realm/realm';
  *    compiled with autoCreate/autoIndex off, so connecting can never create a
  *    collection or build an index in that database. Only read helpers are
  *    exported — never a model.
- *  • The existing realm only (/api — Abhigyan's own system). The bank is the
- *    institute's own content; the platform runtime (other organizations)
- *    never sees it, even if the variable is inherited by the forked process.
+ *  • Both realms (owner's decision, 2026-11-21): the institute's own system
+ *    (/api) and the platform runtime (/platform-api), where EVERY institute on
+ *    the platform reads it. It is shared content, not tenant data — no
+ *    organization filter applies and no organization can change it. Guarded so
+ *    it is never the database a process serves from, and never (on the
+ *    platform) the existing system's database.
  *  • Additive. Questions already referenced by exams and attempts keep
  *    resolving from the bank they were picked from; this bank is consulted for
  *    ids those banks do not hold (see utils/questionSource.ts), and by flows
@@ -57,14 +61,21 @@ export function pipelineDatabaseName(): string | null {
 /**
  * Is the pipeline bank available in this process?
  *
- * Needs `QUESTION_DATABASE_URI` with a database name, and the existing realm.
- * `QUESTION_BANK_PIPELINE=off` is the kill switch: every flow then behaves
- * exactly as it did before this bank existed.
+ * Needs `QUESTION_DATABASE_URI` with a database name. Refused when that
+ * database is the one this process serves (a misconfiguration: the bank would
+ * read the institute's/platform's own collections), and, in the platform
+ * runtime, when it is the existing system's database (LEGACY_DB_NAMES) — the
+ * platform must never reach that. `QUESTION_BANK_PIPELINE=off` is the kill
+ * switch: every flow then behaves exactly as it did before this bank existed.
  */
 export function pipelineBankEnabled(): boolean {
   if (String(process.env.QUESTION_BANK_PIPELINE || '').trim().toLowerCase() === 'off') return false;
-  if (serviceRealm() !== 'existing') return false;
-  return Boolean(pipelineDatabaseName());
+  const name = pipelineDatabaseName();
+  if (!name) return false;
+  const own = databaseNameOf(process.env.MONGO_URI || '');
+  if (own && own.toLowerCase() === name.toLowerCase()) return false;
+  if (serviceRealm() === 'platform' && isLegacyDatabase(configuredUri())) return false;
+  return true;
 }
 
 // ── Connection ───────────────────────────────────────────────────────────────
@@ -341,51 +352,93 @@ function typeClause(type: string): Record<string, unknown> {
 }
 
 export interface BankFilters {
-  subject?: string;
-  chapter?: string;
+  /** One or more subjects; aliases match ("Mathematics" finds "Maths"). */
+  subjects?: string[];
+  /** One or more chapters, exact names (as the chapter facet lists them). */
+  chapters?: string[];
   topic?: string;
+  /** Exam board ("CBSE", "JEE"), case-insensitive. Scopes every level. */
+  board?: string;
   type?: string;
   difficulty?: string;
   origin?: string;
   pyqExam?: string;
   pyqYear?: string | number;
+  isPYQ?: boolean;
   hasDiagram?: string;
   q?: string;
 }
 
 const str = (v: unknown, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
+/** A query value that may be repeated (?chapter=a&chapter=b) — as a clean list. */
+function list(v: unknown, max = 300, splitComma = false): string[] {
+  const raw = Array.isArray(v) ? v : v === undefined || v === null ? [] : [v];
+  const out = raw
+    .flatMap((x) => (typeof x === 'string' ? (splitComma ? x.split(',') : [x]) : []))
+    .map((x) => x.trim().slice(0, max))
+    .filter(Boolean);
+  return [...new Set(out)].slice(0, 100);
+}
+
 /** Read the supported filters from a query string — unknown keys are ignored. */
 export function readBankFilters(query: Record<string, unknown>): BankFilters {
   return {
-    subject: str(query.subject),
-    chapter: str(query.chapter, 300),
+    subjects: list(query.subject, 120, true),
+    chapters: list(query.chapter, 300),
     topic: str(query.topic, 300),
+    board: str(query.board, 40),
     type: str(query.type, 40),
     difficulty: str(query.difficulty, 20),
     origin: str(query.origin, 80),
     pyqExam: str(query.pyqExam, 80),
     pyqYear: str(query.pyqYear, 4),
+    isPYQ: str(query.isPYQ, 5) === 'true',
     hasDiagram: str(query.hasDiagram, 3),
     q: str(query.q ?? query.query, 120),
   };
 }
 
-type Level = 'subject' | 'chapter' | 'topic' | 'all';
+/**
+ * Names that mean the same subject. The institute's subject list says
+ * "Mathematics" where the books (and so the bank) say "Maths"; a teacher
+ * picking either must get the same questions.
+ */
+const SUBJECT_ALIAS_GROUPS: string[][] = [
+  ['maths', 'mathematics', 'math'],
+  ['social science', 'social studies', 'sst'],
+];
+
+/** Case-insensitive exact matchers for subjects and their aliases. */
+export function subjectMatchers(names: string[]): RegExp[] {
+  const wanted = new Set<string>();
+  for (const name of names) {
+    const key = name.trim().toLowerCase();
+    if (!key) continue;
+    wanted.add(key);
+    SUBJECT_ALIAS_GROUPS.find((g) => g.includes(key))?.forEach((alias) => wanted.add(alias));
+  }
+  return [...wanted].map((s) => new RegExp(`^${escapeRegex(s)}$`, 'i'));
+}
+
+type Level = 'base' | 'subject' | 'chapter' | 'topic' | 'all';
 
 /**
  * The filter for a request, built only from the levels asked for: the facet
  * for chapters is narrowed by subject but not by chapter, and so on, so each
- * dropdown always lists what is reachable from the levels above it.
+ * dropdown always lists what is reachable from the levels above it. The board
+ * is the base of every level (it decides which subjects exist at all).
  */
 export function buildBankFilter(f: BankFilters, upTo: Level = 'all'): Record<string, unknown> {
   const and: Record<string, unknown>[] = [{ isActive: { $ne: false } }];
-  const levels: Level[] = ['subject', 'chapter', 'topic', 'all'];
+  const levels: Level[] = ['base', 'subject', 'chapter', 'topic', 'all'];
   const reach = levels.indexOf(upTo);
-  if (reach >= 0 && f.subject) and.push({ subject: f.subject });
-  if (reach >= 1 && f.chapter) and.push({ chapter: f.chapter });
-  if (reach >= 2 && f.topic) and.push({ topic: f.topic });
-  if (reach >= 3) {
+  if (f.board) and.push({ board: new RegExp(`^${escapeRegex(f.board)}$`, 'i') });
+  if (reach >= 1 && f.subjects?.length) and.push({ subject: { $in: subjectMatchers(f.subjects) } });
+  if (reach >= 2 && f.chapters?.length) and.push({ chapter: { $in: f.chapters } });
+  if (reach >= 3 && f.topic) and.push({ topic: f.topic });
+  if (reach >= 4) {
+    if (f.isPYQ) and.push({ isPYQ: true });
     if (f.type) and.push(typeClause(f.type));
     if (f.difficulty) and.push({ difficulty: f.difficulty.toLowerCase() });
     if (f.origin) and.push(f.origin === 'PYQ' ? { isPYQ: true } : { questionOrigin: f.origin });
@@ -452,16 +505,21 @@ const byCountThenName = (a: { value: string; count: number }, b: { value: string
 export async function pipelineFilterOptions(classLevel: unknown, f: BankFilters) {
   const collection = requireCollection(classLevel);
   const model = modelFor(collection);
-  const atTopic = buildBankFilter({ ...f, type: '', difficulty: '', origin: '', pyqExam: '', pyqYear: '', hasDiagram: '', q: '' }, 'all');
+  const atTopic = buildBankFilter(
+    { ...f, type: '', difficulty: '', origin: '', pyqExam: '', pyqYear: '', isPYQ: false, hasDiagram: '', q: '' },
+    'all',
+  );
   const [facets] = (await model
     .aggregate([
       { $match: { isActive: { $ne: false } } },
       {
         $facet: {
-          subjects: [{ $group: { _id: '$subject', n: { $sum: 1 } } }],
+          boards: [{ $group: { _id: '$board', n: { $sum: 1 } } }],
+          subjects: [{ $match: buildBankFilter(f, 'base') }, { $group: { _id: '$subject', n: { $sum: 1 } } }],
           chapters: [
             { $match: buildBankFilter(f, 'subject') },
-            { $group: { _id: '$chapter', n: { $sum: 1 }, order: { $min: '$bookChapterNo' }, subject: { $first: '$subject' } } },
+            // Per subject: the same chapter name in two subjects is two chapters.
+            { $group: { _id: { subject: '$subject', chapter: '$chapter' }, n: { $sum: 1 }, order: { $min: '$bookChapterNo' } } },
           ],
           topics: [{ $match: buildBankFilter(f, 'chapter') }, { $group: { _id: '$topic', n: { $sum: 1 } } }],
           types: [
@@ -509,9 +567,15 @@ export async function pipelineFilterOptions(classLevel: unknown, f: BankFilters)
     classLevel: collection.slice(6),
     subjects: list(facets.subjects).sort(byCountThenName),
     // Book order when the bank knows it (bookChapterNo), else alphabetical.
+    boards: list(facets.boards).sort(byCountThenName),
     chapters: (facets.chapters || [])
-      .filter((r: any) => r._id)
-      .map((r: any) => ({ value: String(r._id), count: r.n as number, order: typeof r.order === 'number' ? r.order : null, subject: r.subject || '' }))
+      .filter((r: any) => r._id?.chapter)
+      .map((r: any) => ({
+        value: String(r._id.chapter),
+        count: r.n as number,
+        order: typeof r.order === 'number' ? r.order : null,
+        subject: String(r._id.subject || ''),
+      }))
       .sort((a: any, b: any) => (a.subject || '').localeCompare(b.subject || '') || (a.order ?? 999) - (b.order ?? 999) || a.value.localeCompare(b.value)),
     topics: list(facets.topics).sort(byCountThenName),
     types,
@@ -529,7 +593,7 @@ export async function pipelineFilterOptions(classLevel: unknown, f: BankFilters)
 export async function pipelineQuestionPage(classLevel: unknown, f: BankFilters, pageIn: unknown, limitIn: unknown) {
   const collection = requireCollection(classLevel);
   const model = modelFor(collection);
-  const limit = Math.min(100, Math.max(1, Number.parseInt(String(limitIn ?? '30'), 10) || 30));
+  const limit = Math.min(200, Math.max(1, Number.parseInt(String(limitIn ?? '30'), 10) || 30));
   const page = Math.max(1, Number.parseInt(String(pageIn ?? '1'), 10) || 1);
   const [result] = (await model
     .aggregate([
@@ -559,6 +623,71 @@ export async function pipelineQuestionPage(classLevel: unknown, f: BankFilters, 
     totalPages: Math.max(1, Math.ceil(total / limit)),
     class: collection.slice(6),
   };
+}
+
+/**
+ * A window of a class's questions by offset — for endpoints that page by
+ * `skip` and merge this bank after another one. `limit <= 0` returns only the
+ * total. Diagrams are kept (`hasDiagram` is set either way): the pickers that
+ * use this print papers and render previews from what it returns.
+ */
+export async function pipelineQuestionSlice(
+  classLevel: unknown,
+  f: BankFilters,
+  skip: number,
+  limit: number,
+): Promise<{ questions: any[]; total: number }> {
+  if (!pipelineBankEnabled()) return { questions: [], total: 0 };
+  const collection = pipelineCollectionFor(classLevel);
+  if (!collection) return { questions: [], total: 0 };
+  const items: Record<string, unknown>[] =
+    limit > 0
+      ? [{ $skip: Math.max(0, Math.floor(skip)) }, { $limit: Math.min(1000, Math.floor(limit)) }, { $addFields: { hasDiagram: HAS_DIAGRAM_EXPR } }]
+      : [{ $match: { $expr: false } }];
+  const [result] = (await modelFor(collection)
+    .aggregate([
+      { $match: buildBankFilter(f, 'all') },
+      { $sort: { subject: 1, bookChapterNo: 1, chapter: 1, qKey: 1, pyqYear: -1, pyqKey: 1, _id: 1 } },
+      { $facet: { items: items as any, total: [{ $count: 'n' }] } },
+    ])
+    .allowDiskUse(true)
+    .exec()) as any[];
+  return {
+    questions: (result?.items || []).map((d: any) => normalizePipelineQuestion(d)),
+    total: result?.total?.[0]?.n || 0,
+  };
+}
+
+/** Topics grouped as the paper flow lists them: { subject, topic, chapter, board, count }. */
+export async function pipelineTopicGroups(
+  classLevel: unknown,
+  f: BankFilters,
+): Promise<Array<{ subject: string; topic: string; chapter: string; board: string; count: number }>> {
+  if (!pipelineBankEnabled()) return [];
+  const collection = pipelineCollectionFor(classLevel);
+  if (!collection) return [];
+  const rows = (await modelFor(collection)
+    .aggregate([
+      { $match: buildBankFilter(f, 'all') },
+      {
+        $group: {
+          _id: { subject: '$subject', topic: '$topic', chapter: '$chapter', board: '$board' },
+          count: { $sum: 1 },
+          order: { $min: '$bookChapterNo' },
+        },
+      },
+      { $sort: { order: 1, '_id.chapter': 1, '_id.topic': 1 } },
+    ])
+    .exec()) as any[];
+  return rows
+    .filter((r) => r._id?.topic)
+    .map((r) => ({
+      subject: String(r._id.subject || ''),
+      topic: String(r._id.topic),
+      chapter: String(r._id.chapter || ''),
+      board: String(r._id.board || ''),
+      count: r.count,
+    }));
 }
 
 /** One question in full — including its diagram — for a preview. */
@@ -610,5 +739,100 @@ export async function paperCandidates(
     .find(paperEligibleFilter(subjects))
     .select('_id subject chapter difficulty')
     .lean()
+    .exec()) as any[];
+}
+
+// ── Student self-practice (custom practice tests, lost-marks practice sets) ──
+
+/**
+ * Questions a self-practice test may use: objective and auto-gradable — an MCQ
+ * with a correct option marked (single or multi-correct) or a numerical with
+ * an answer. Written answers would need AI grading on every practice attempt,
+ * so they are left to teacher-set exams.
+ */
+export function practiceEligibleClause(): Record<string, unknown> {
+  return {
+    isActive: { $ne: false },
+    $or: [
+      { type: 'mcq', 'options.isCorrect': true },
+      { type: 'integer', correctAnswerText: { $nin: ['', null] } },
+    ],
+  };
+}
+
+export interface PipelinePracticeMeta {
+  subjects: Array<{ name: string; questionCount: number }>;
+  chapters: Record<string, Array<{ name: string; questionCount: number }>>;
+  difficultyStats: { easy: number; medium: number; hard: number };
+  totalQuestions: number;
+}
+
+/** What a student of this class can build a practice test from (chapters in book order). */
+export async function pipelinePracticeMeta(classLevel: unknown): Promise<PipelinePracticeMeta> {
+  const empty: PipelinePracticeMeta = { subjects: [], chapters: {}, difficultyStats: { easy: 0, medium: 0, hard: 0 }, totalQuestions: 0 };
+  if (!pipelineBankEnabled()) return empty;
+  const collection = pipelineCollectionFor(classLevel);
+  if (!collection) return empty;
+  const [facets] = (await modelFor(collection)
+    .aggregate([
+      { $match: practiceEligibleClause() },
+      {
+        $facet: {
+          subjects: [{ $group: { _id: '$subject', n: { $sum: 1 } } }, { $sort: { _id: 1 } }],
+          chapters: [
+            { $group: { _id: { subject: '$subject', chapter: '$chapter' }, n: { $sum: 1 }, order: { $min: '$bookChapterNo' } } },
+            { $sort: { '_id.subject': 1, order: 1, '_id.chapter': 1 } },
+          ],
+          difficulty: [{ $group: { _id: '$difficulty', n: { $sum: 1 } } }],
+          total: [{ $count: 'n' }],
+        },
+      },
+    ])
+    .exec()) as any[];
+  const chapters: PipelinePracticeMeta['chapters'] = {};
+  for (const r of facets?.chapters || []) {
+    if (!r._id?.subject || !r._id?.chapter) continue;
+    (chapters[r._id.subject] ||= []).push({ name: String(r._id.chapter), questionCount: r.n });
+  }
+  const difficultyStats = { easy: 0, medium: 0, hard: 0 };
+  for (const r of facets?.difficulty || []) {
+    if (r._id === 'easy' || r._id === 'medium' || r._id === 'hard') difficultyStats[r._id as 'easy' | 'medium' | 'hard'] = r.n;
+  }
+  return {
+    subjects: (facets?.subjects || []).filter((r: any) => r._id).map((r: any) => ({ name: String(r._id), questionCount: r.n })),
+    chapters,
+    difficultyStats,
+    totalQuestions: facets?.total?.[0]?.n || 0,
+  };
+}
+
+/**
+ * A random draw of practice-eligible questions. `chaptersLoose` matches
+ * chapter names case-insensitively (the lost-marks practice set names chapters
+ * as an exam's own questions spell them).
+ */
+export async function samplePipelinePractice(
+  classLevel: unknown,
+  opts: { subjects?: string[]; chapters?: string[]; chaptersLoose?: boolean; difficulty?: string; size: number; excludeIds?: unknown[] },
+): Promise<Array<{ _id: Types.ObjectId; text?: string; subject?: string }>> {
+  if (!pipelineBankEnabled() || opts.size <= 0) return [];
+  const collection = pipelineCollectionFor(classLevel);
+  if (!collection) return [];
+  const and: Record<string, unknown>[] = [practiceEligibleClause()];
+  if (opts.subjects?.length) and.push({ subject: { $in: subjectMatchers(opts.subjects) } });
+  if (opts.chapters?.length) {
+    and.push({
+      chapter: {
+        $in: opts.chaptersLoose
+          ? opts.chapters.map((c) => new RegExp(`^${escapeRegex(c.trim())}$`, 'i'))
+          : opts.chapters,
+      },
+    });
+  }
+  if (opts.difficulty) and.push({ difficulty: opts.difficulty });
+  const exclude = objectIdsOf(opts.excludeIds || []);
+  if (exclude.length) and.push({ _id: { $nin: exclude } });
+  return (await modelFor(collection)
+    .aggregate([{ $match: { $and: and } }, { $sample: { size: Math.min(500, Math.floor(opts.size)) } }, { $project: { _id: 1, text: 1, subject: 1 } }])
     .exec()) as any[];
 }

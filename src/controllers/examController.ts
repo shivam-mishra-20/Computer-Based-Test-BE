@@ -5,6 +5,12 @@ import { logAudit } from '../utils/logger';
 import { tenantScope } from '../core/tenancy';
 import type { GeneratedPaperResult } from '../services/aiService';
 import { AnswerKeyError } from '../services/questionAnswerKey';
+import {
+  wantsSharedBank,
+  withSharedChapters,
+  withSharedPage,
+  withSharedTopics,
+} from '../services/questionBank/sharedBank';
 
 /** 400 body; an answer-key refusal also lists the offending questions. */
 function badRequest(err: any, fallback: string) {
@@ -195,13 +201,19 @@ export const getTopicsCtrl = async (req: Request, res: Response) => {
       { $sort: { '_id.chapter': 1, '_id.topic': 1 } },
     ]);
 
-    res.json(topics.map((t) => ({
+    const ownTopics = topics.map((t) => ({
       subject: t._id.subject,
       topic: t._id.topic,
       chapter: t._id.chapter,
       board: t._id.board,
       count: t.count,
-    })));
+    }));
+    // Pickers that ask (`withShared=1`) also get the shared bank's topics.
+    res.json(
+      wantsSharedBank(req.query as Record<string, unknown>)
+        ? await withSharedTopics(className, req.query as Record<string, unknown>, ownTopics)
+        : ownTopics,
+    );
   } catch (err: any) {
     res.status(500).json({ message: err.message || 'Failed to fetch topics' });
   }
@@ -265,9 +277,19 @@ export const getQuestionsForPaperCtrl = async (req: Request, res: Response) => {
       query = query.limit(limitNum).skip(skipNum);
     }
     
-    const questions = await query;
-    const total = await ClassQuestion.countDocuments(filter);
-    
+    const ownQuestions = await query;
+    const ownTotal = await ClassQuestion.countDocuments(filter);
+    // Pickers that ask (`withShared=1`) also get the shared question bank,
+    // after the institute's own questions (limit 0 = everything, as before).
+    const { items: questions, total } = wantsSharedBank(req.query as Record<string, unknown>)
+      ? await withSharedPage(className, req.query as Record<string, unknown>, {
+          items: ownQuestions,
+          total: ownTotal,
+          skip: skipNum,
+          limit: limitNum,
+        })
+      : { items: ownQuestions, total: ownTotal };
+
     res.json({
       items: questions,
       total,
@@ -310,7 +332,13 @@ export const getChaptersCtrl = async (req: Request, res: Response) => {
       { $sort: { _id: 1 } },
     ]);
 
-    res.json(chapters.map((c) => ({ chapter: c._id, count: c.count })));
+    const ownChapters = chapters.map((c) => ({ chapter: c._id, count: c.count }));
+    // Pickers that ask (`withShared=1`) also get the shared bank's chapters.
+    res.json(
+      wantsSharedBank(req.query as Record<string, unknown>)
+        ? await withSharedChapters(className, req.query as Record<string, unknown>, ownChapters)
+        : ownChapters,
+    );
   } catch (err: any) {
     res.status(500).json({ message: err.message || 'Failed to fetch chapters' });
   }

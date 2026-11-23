@@ -243,20 +243,11 @@ export async function getAttemptView(attemptId: string, userId: string) {
     const practiceTest = await PracticeTest.findById(attempt.practiceTestId);
     if (!practiceTest) throw new Error('Practice test not found');
     
-    // Get questions from the class-specific collection
-    const mongoose = await import('mongoose');
-    const classLevel = practiceTest.classLevel || 'class_11';
-    const normalized = classLevel.toLowerCase().replace(/\s+/g, '_');
-    const collection = mongoose.default.connection.collection(normalized);
-    
-    const qids = practiceTest.questionIds.map((id: any) => new mongoose.Types.ObjectId(id));
-    // Explicitly scoped. This is the RAW driver, so no Mongoose middleware runs
-    // and `TENANT_ENFORCEMENT` cannot help it at any setting. The ids come from
-    // a PracticeTest the tenant owns, which makes it safe by key — the same
-    // defence-in-depth the $lookup audit requires of its SAFE-BY-KEY joins.
-    const questionDocs = await collection
-      .find({ _id: { $in: qids }, ...tenantScope() })
-      .toArray();
+    // From the bank the practice test was drawn from (the question pipeline
+    // bank for new tests, the class collection for older ones) — one loader,
+    // tenant-scoped where the class collections are read raw.
+    const { loadPracticeQuestionDocs } = await import('./practiceTestService');
+    const questionDocs = await loadPracticeQuestionDocs(practiceTest);
     
     // Build sections (practice tests have a single "main" section)
     const sections = [{
@@ -762,9 +753,8 @@ export async function submitAttempt(attemptId: string, userId: string, auto = fa
   let baseMaxScore = attempt.maxScore || 0;
 
   if (attempt.practiceTestId) {
-    // Practice test - load from class-specific collection
+    // Practice test - questions from the bank the test was drawn from
     const PracticeTest = (await import('../models/PracticeTest')).default;
-    const mongoose = await import('mongoose');
     
     const practiceTest = await PracticeTest.findById(attempt.practiceTestId);
     if (!practiceTest) throw new Error('Practice test not found');
@@ -777,19 +767,9 @@ export async function submitAttempt(attemptId: string, userId: string, auto = fa
     // Use practice test marking scheme
     markingScheme = practiceTest.markingScheme;
     
-    // Load questions from class-specific collection
-    const classLevel = practiceTest.classLevel || 'class_11';
-    const normalized = classLevel.toLowerCase().replace(/\s+/g, '_');
-    const collection = mongoose.default.connection.collection(normalized);
-    
-    const qids = practiceTest.questionIds.map((id: any) => new mongoose.Types.ObjectId(id));
-    // Explicitly scoped. This is the RAW driver, so no Mongoose middleware runs
-    // and `TENANT_ENFORCEMENT` cannot help it at any setting. The ids come from
-    // a PracticeTest the tenant owns, which makes it safe by key — the same
-    // defence-in-depth the $lookup audit requires of its SAFE-BY-KEY joins.
-    const questionDocs = await collection
-      .find({ _id: { $in: qids }, ...tenantScope() })
-      .toArray();
+    // From the bank the practice test was drawn from (see the attempt view).
+    const { loadPracticeQuestionDocs } = await import('./practiceTestService');
+    const questionDocs = await loadPracticeQuestionDocs(practiceTest);
     qmap = new Map(questionDocs.map((q: any) => [q._id.toString(), q]));
   } else {
     // Regular exam

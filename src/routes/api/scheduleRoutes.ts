@@ -8,7 +8,7 @@ import Batch from '../../models/Batch';
 import User from '../../models/User';
 import Leave from '../../models/Leave';
 import AppSetting from '../../models/AppSetting';
-import { authMiddleware} from '../../middlewares/authMiddleware';
+import { authMiddleware, requireRole } from '../../middlewares/authMiddleware';
 import { aiLimiter, uploadLimiter } from '../../middlewares/rateLimiter';
 import { sendScheduleNotification, sendTeacherNotification } from '../../services/notificationService';
 import { initFirebaseAdmin, uploadToFirebase } from '../../services/firebaseService';
@@ -42,6 +42,7 @@ import {
 import { getOrgConfiguration } from '../../core/config/orgConfig';
 import { putTenantFile } from '../../core/storage/storageService';
 import { INSTITUTE_ACCOUNT_CLAUSE } from '../../utils/instituteAudience';
+import { loadStaffAvailability, resolveAvailabilityDate } from '../../services/schedule/staffAvailability';
 
 // Initialize Firebase Admin on module load
 let firebaseAdmin: any = null;
@@ -1008,6 +1009,32 @@ router.get('/timetable', authMiddleware, async (req: Request, res: Response) => 
 // ========================
 // LIVE SCHEDULE
 // ========================
+
+// Staff availability — every teacher's classes and free slots for one day.
+// Staff only: colleagues' timetables and leave status are not student data.
+// Cached per viewer (the payload marks "you"), and any schedule write clears it
+// through the existing `schedule` invalidation pattern; leave changes age out
+// within the TTL.
+router.get(
+  '/staff-availability',
+  authMiddleware,
+  requireRole('teacher', 'admin'),
+  cacheMiddleware({
+    ttl: 60,
+    keyFn: (req) => `schedule-staff-availability:user:${(req as any).user.id}:${String(req.query.date || 'today')}`,
+  }),
+  async (req: Request, res: Response) => {
+    try {
+      const day = resolveAvailabilityDate(req.query.date);
+      if (!day) return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+      const payload = await loadStaffAvailability({ ...day, viewerId: (req as any).user?.id });
+      res.json(payload);
+    } catch (error: any) {
+      console.error('Error building staff availability:', error);
+      res.status(500).json({ error: 'Could not load staff availability' });
+    }
+  }
+);
 
 // Get institute-wide view of all classes for a specific date
 router.get('/institute-view', authMiddleware, async (req: Request, res: Response) => {

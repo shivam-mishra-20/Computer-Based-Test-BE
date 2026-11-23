@@ -81,13 +81,11 @@ export interface AttemptQuestions {
 export async function loadAttemptQuestions(attempt: any): Promise<AttemptQuestions> {
   if (attempt.practiceTestId) {
     const PracticeTest = (await import('../../models/PracticeTest')).default;
-    const mongoose = await import('mongoose');
     const pt: any = await PracticeTest.findById(attempt.practiceTestId);
     if (!pt) throw httpError(404, 'Practice test not found');
-    const collection = mongoose.default.connection.collection(String(pt.classLevel || 'class_11').toLowerCase().replace(/\s+/g, '_'));
-    const qids = pt.questionIds.map((id: any) => new mongoose.Types.ObjectId(id));
-    // Raw driver: explicitly tenant-scoped, as in attemptService.submitAttempt.
-    const docs = await collection.find({ _id: { $in: qids }, ...tenantScope() }).toArray();
+    // From the bank the practice test was drawn from (practiceTestService).
+    const { loadPracticeQuestionDocs } = await import('../practiceTestService');
+    const docs = await loadPracticeQuestionDocs(pt);
     const correct = Number(pt.markingScheme?.correct) || 1;
     return { kind: 'practice', qmap: new Map(docs.map((q: any) => [String(q._id), q])), maxFor: () => correct, classLevel: pt.classLevel };
   }

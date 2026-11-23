@@ -25,6 +25,7 @@
     "ai:indexes": "ts-node --transpile-only scripts/ai-indexes.ts",
     "verify:teacher-activity": "ts-node --transpile-only src/scripts/verify_teacher_activity.ts",
     "verify:daily-hours": "ts-node --transpile-only src/scripts/verify_daily_hours.ts",
+    "verify:staff-availability": "ts-node --transpile-only src/scripts/verify_staff_availability.ts",
     "verify:isolation-filter": "ts-node scripts/verify-isolation-filter.ts",
     "verify:public-visibility": "ts-node scripts/verify-public-visibility.ts",
     "verify:assessment": "ts-node scripts/verify-public-assessment.ts",

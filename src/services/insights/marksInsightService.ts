@@ -28,6 +28,7 @@ import { loadAttemptQuestions } from '../grading/aiGradingService';
 import { isWrittenAnswerType } from '../grading/prepare';
 import { questionVersionOf } from '../explanations/explanationService';
 import { formatClassCollection } from '../../models/ClassQuestion';
+import { pipelineBankEnabled, samplePipelinePractice } from '../questionBank/pipelineBank';
 import { FILL_TYPES, INTEGER_TYPES, MULTI_SELECT_TYPES, SINGLE_CHOICE_TYPES, TRUEFALSE_TYPES } from '../questionAnswerKey';
 import { ai, pickModel, AiError } from '../../ai';
 import { aiFeatureRefusal } from '../../core/ai/featureGate';
@@ -268,23 +269,18 @@ export async function decideClassification(input: { id: string; action: 'approve
 
 const PRACTICE_TYPES = [...SINGLE_CHOICE_TYPES, ...MULTI_SELECT_TYPES, ...TRUEFALSE_TYPES, ...INTEGER_TYPES, ...FILL_TYPES];
 
-export async function buildPracticeSet(attemptId: string, userId: string, count = 10) {
-  const insights = await attemptInsights(attemptId, userId);
-  const chapters = insights.chapters.filter((c) => c.chapter).slice(0, 3).map((c) => c.chapter as string);
-  if (!chapters.length) {
-    throw httpError(409, 'There are no chapters to practise from this test yet (no lost marks, or chapters not yet classified).', 'NOTHING_TO_PRACTISE');
-  }
-  const attempt: any = await Attempt.findById(attemptId).lean();
-  const questions = await loadAttemptQuestions(attempt);
-  const classLevel = questions.classLevel;
-  if (!classLevel) throw httpError(400, 'The class for this test is unknown.');
+/**
+ * The original practice-set draw from the main database's class collection,
+ * unchanged. Used only where the question pipeline bank is not available (the
+ * platform runtime); the institute's own system draws from the pipeline bank.
+ */
+async function sampleLegacyPractice(classLevel: string, chapters: string[], excludeIds: string[], n: number): Promise<any[]> {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const mongoose = require('mongoose');
   const collection = mongoose.connection.collection(formatClassCollection(classLevel));
-  const exclude = [...questions.qmap.keys()].map((id) => new Types.ObjectId(id));
-  const n = Math.max(5, Math.min(30, Math.floor(count)));
+  const exclude = excludeIds.map((id) => new Types.ObjectId(id));
   // Raw driver: tenant scope is explicit, as everywhere the class bank is read raw.
-  const sampled: any[] = await collection
+  return collection
     .aggregate([
       {
         $match: {
@@ -299,6 +295,30 @@ export async function buildPracticeSet(attemptId: string, userId: string, count 
       { $project: { _id: 1, text: 1, 'tags.subject': 1, subject: 1 } },
     ])
     .toArray();
+}
+
+export async function buildPracticeSet(attemptId: string, userId: string, count = 10) {
+  const insights = await attemptInsights(attemptId, userId);
+  const chapters = insights.chapters.filter((c) => c.chapter).slice(0, 3).map((c) => c.chapter as string);
+  if (!chapters.length) {
+    throw httpError(409, 'There are no chapters to practise from this test yet (no lost marks, or chapters not yet classified).', 'NOTHING_TO_PRACTISE');
+  }
+  const attempt: any = await Attempt.findById(attemptId).lean();
+  const questions = await loadAttemptQuestions(attempt);
+  const classLevel = questions.classLevel;
+  if (!classLevel) throw httpError(400, 'The class for this test is unknown.');
+  const n = Math.max(5, Math.min(30, Math.floor(count)));
+  // New practice sets draw from the question pipeline bank (objective,
+  // auto-gradable questions of the same chapters, matched case-insensitively).
+  const fromPipeline = pipelineBankEnabled();
+  const sampled: any[] = fromPipeline
+    ? await samplePipelinePractice(classLevel, {
+        chapters,
+        chaptersLoose: true,
+        size: n * 2,
+        excludeIds: [...questions.qmap.keys()],
+      })
+    : await sampleLegacyPractice(classLevel, chapters, [...questions.qmap.keys()], n);
   const seen = new Set<string>();
   const picked = sampled.filter((q) => {
     const key = String(q.text || '').trim().toLowerCase();
@@ -326,6 +346,7 @@ export async function buildPracticeSet(attemptId: string, userId: string, count 
     duration: { type: 'none' },
     markingScheme: { correct: 1, incorrect: 0, unattempted: 0 },
     status: 'created',
+    ...(fromPipeline ? { questionSource: 'pipeline' } : {}),
   });
   return { practiceTestId: String(practice._id), questionCount: picked.length, chapters };
 }

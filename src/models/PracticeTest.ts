@@ -39,6 +39,12 @@ export interface IPracticeTest extends Document {
   preset?: string;              // Preset name if created from one
   status: PracticeTestStatus;
   insufficientQuestionsWarning?: string;  // Warning message if fewer questions available
+  /**
+   * Bank `questionIds` were drawn from. Absent (every test made before the
+   * question pipeline bank) = the main database's class_N collection; read
+   * through practiceTestService.loadPracticeQuestionDocs, never directly.
+   */
+  questionSource?: 'legacy' | 'pipeline';
   createdAt: Date;
   updatedAt: Date;
 }
@@ -98,6 +104,7 @@ const practiceTestSchema = new Schema<IPracticeTest>(
       index: true 
     },
     insufficientQuestionsWarning: { type: String },
+    questionSource: { type: String, enum: ['legacy', 'pipeline'], required: false },
   },
   { timestamps: true }
 );
