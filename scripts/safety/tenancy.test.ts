@@ -492,7 +492,9 @@ async function main() {
       // 39 since 2026-10-25: the seven admissions routes — seats, the website
       // enquiry, the application behind a family's personal link (four), and
       // the registration-ID lookup for the fee page.
-      PUBLIC_ROUTE_ALLOWLIST.length === 39,
+      // 40 since 2026-11-30: GET /api/admissions/test-dates — the Sunday
+      // admission-test dates the enquiry form offers (dates only, no bookings).
+      PUBLIC_ROUTE_ALLOWLIST.length === 40,
       `got ${PUBLIC_ROUTE_ALLOWLIST.length} — if intentional, update the test`,
     );
     check(

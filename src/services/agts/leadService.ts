@@ -31,6 +31,7 @@ import {
   type LeadListQuery,
   type RegistrationInput,
 } from './agtsValidation';
+import { istNow } from '../admissions/calendar';
 
 export class LeadNotFound extends Error {
   status = 404;
@@ -191,7 +192,7 @@ export async function recordGuidanceRequest(
 // ── Admin reads ─────────────────────────────────────────────────────────────
 
 const LIST_PROJECTION =
-  'phone email student studentNames guardian status channels consent.contact consent.grantedAt agts followUpAt lastContactedAt lastContactChannel guidance.requested guidance.requestedAt guidance.preferredTime attribution.first.source attribution.first.medium attribution.first.campaign admission owner enquiry.count enquiry.lastAt enquiry.source application.submittedAt application.registrationId application.tokenIssuedAt offer.classLevel offer.stream offer.holdUntil enrolment.paidAt createdAt updatedAt';
+  'phone email student studentNames guardian status channels consent.contact consent.grantedAt agts followUpAt lastContactedAt lastContactChannel guidance.requested guidance.requestedAt guidance.preferredTime attribution.first.source attribution.first.medium attribution.first.campaign admission owner enquiry.count enquiry.lastAt enquiry.source application.submittedAt application.registrationId application.tokenIssuedAt offer.classLevel offer.stream offer.holdUntil enrolment.paidAt lastRemark testBooking.date testBooking.by demoBooking.date createdAt updatedAt';
 
 /**
  * The filter every count shares: organization and channel. No channel means
@@ -215,6 +216,13 @@ function listFilter(query: LeadListQuery, now = new Date()): Record<string, unkn
   if (query.owner === 'none') filter['owner.id'] = null;
   else if (query.owner && Types.ObjectId.isValid(query.owner)) filter['owner.id'] = new Types.ObjectId(query.owner);
   if (query.guidance) filter['guidance.requested'] = true;
+  // Booked dates are IST calendar strings, so "from today" is a string compare.
+  for (const [key, path] of [['testDate', 'testBooking.date'], ['demoDate', 'demoBooking.date']] as const) {
+    const value = query[key];
+    if (value === 'upcoming') filter[path] = { $gte: istNow(now).today };
+    else if (value === 'none') filter[path] = { $in: [null, ''] };
+    else if (value) filter[path] = value;
+  }
   if (query.from || query.to) {
     const range: Record<string, Date> = {};
     if (query.from) range.$gte = query.from;
@@ -368,9 +376,17 @@ export async function updateLeadStatus(leadId: string, status: LeadStatus, note:
   return staffLeadView(lead);
 }
 
+/**
+ * A staff remark ("Parent will visit on Sunday", "Fees too high"). Marked as
+ * a remark so the desk can show staff remarks apart from the system's own
+ * notes, and copied to `lastRemark` so the family list can show the newest
+ * one in a column without loading every note.
+ */
 export async function addLeadNote(leadId: string, text: string, actor: Actor) {
   const lead = await findScopedLead(leadId);
-  lead.notes.push({ text, at: new Date(), by: actorId(actor), byName: actorName(actor) });
+  const at = new Date();
+  lead.notes.push({ text, at, by: actorId(actor), byName: actorName(actor), kind: 'remark' });
+  lead.set('lastRemark', { text: text.slice(0, 300), at, byName: actorName(actor) });
   if (lead.notes.length > 500) lead.notes.splice(0, lead.notes.length - 500);
   await lead.save();
   await logAudit(actor.id, 'agts.lead.note', String(lead._id));

@@ -329,6 +329,10 @@ export interface LeadListQuery {
   stream?: string;
   /** 'none' = unassigned; otherwise a user id (the route resolves 'me'). */
   owner?: string;
+  /** Booked admission test: one date (`YYYY-MM-DD`), 'upcoming' (today on), or 'none'. */
+  testDate?: string;
+  /** Booked demo class, the same way. */
+  demoDate?: string;
   page: number;
   limit: number;
   sort: 'recent' | 'score' | 'followup' | 'created' | 'name';
@@ -373,6 +377,10 @@ export function parseLeadListQuery(query: Record<string, unknown>): LeadListQuer
   const followUp = cleanText(query.followUp, 10);
   if (followUp === 'due' || followUp === 'upcoming' || followUp === 'none') out.followUp = followUp;
   if (query.guidance === 'true' || query.guidance === '1') out.guidance = true;
+  for (const key of ['testDate', 'demoDate'] as const) {
+    const value = cleanText(query[key], 10);
+    if (value === 'upcoming' || value === 'none' || /^\d{4}-\d{2}-\d{2}$/.test(value)) out[key] = value;
+  }
   const page = Math.floor(Number(query.page));
   if (Number.isFinite(page) && page >= 1 && page <= 10000) out.page = page;
   const limit = Math.floor(Number(query.limit));

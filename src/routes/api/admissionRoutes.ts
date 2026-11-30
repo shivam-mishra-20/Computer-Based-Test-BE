@@ -9,15 +9,19 @@
  *   POST   /application/:token/documents             upload one document (multipart `file`, `kind`)
  *   DELETE /application/:token/documents/:documentId remove one before a decision
  *   GET    /registration/:registrationId             fee-page lookup: class and status only
+ *   GET    /test-dates                               Scholarship test dates a family can pick now
+ *                                                   (demo-class dates come with GET /application/:token)
  *
  *   :token is the 192-bit personal link staff send; only its hash is stored.
  *
  * Staff (`enquiries.manage`; creating a student login also needs
  * `students.create`):
- *   GET   /admin/meta                                current session, hold days, staff list
- *   GET   /admin/leads                               every channel; filters as /api/agts
+ *   GET   /admin/meta                                current session, hold days, staff list, test dates
+ *   GET   /admin/leads                               every channel; filters as /api/agts (+ testDate)
+ *   POST  /admin/leads                               an enquiry typed in at the desk (walk-in, call…)
  *   GET   /admin/leads/:leadId
  *   PATCH /admin/leads/:leadId/owner
+ *   PATCH /admin/leads/:leadId/calendar-date         book, move or clear the test or demo-class date ({kind, date})
  *   POST  /admin/leads/:leadId/application-link
  *   POST  /admin/leads/:leadId/offer
  *   POST  /admin/leads/:leadId/waitlist
@@ -27,9 +31,11 @@
  *                                                   (also needs `enquiries.delete`)
  *   GET   /admin/seats?session=   PUT /admin/seats
  *   GET   /admin/funnel?session=
+ *   GET   /admin/calendars/:kind   PUT /admin/calendars/:kind   kind = test | demo
  *
- * Status, notes, follow-ups and the contact log are the existing
- * /api/agts/admin/leads/:leadId/* routes — they were never AGTS-specific.
+ * Status, notes (staff remarks), follow-ups and the contact log are the
+ * existing /api/agts/admin/leads/:leadId/* routes — they were never
+ * AGTS-specific.
  *
  * Every handler reads an explicit allow-list of body fields (admissionValidation).
  */
@@ -50,6 +56,7 @@ import { parseLeadListQuery, parseNote } from '../../services/agts/agtsValidatio
 import {
   AdmissionError,
   addApplicationDocument,
+  addStaffEnquiry,
   assignOwner,
   deleteLead,
   documentUrl,
@@ -63,10 +70,13 @@ import {
   recordEnrolment,
   removeApplicationDocument,
   saveSeatTable,
+  setCalendarDate,
   submitApplication,
   submitEnquiry,
   waitlistLead,
 } from '../../services/admissions/admissionService';
+import { isCalendarKind, parseCalendar, type CalendarKind } from '../../services/admissions/calendar';
+import { calendarSummaries, calendarView, getPublicCalendar, saveCalendar } from '../../services/admissions/calendarService';
 import {
   AdmissionValidationError,
   currentAdmissionSession,
@@ -78,9 +88,11 @@ import {
   parseOwner,
   parseRegistrationId,
   parseSeatRows,
+  parseCalendarDateChange,
   seatHoldDays,
   validateApplication,
   validateEnquiry,
+  validateStaffEnquiry,
 } from '../../services/admissions/admissionValidation';
 
 const router = Router();
@@ -95,7 +107,9 @@ function fail(res: Response, err: unknown, fallback: string) {
     return res.status(400).json({ message: err.message, code: 'ADMISSION_VALIDATION', errors: err.errors });
   }
   if (err instanceof AdmissionError) {
-    return res.status(err.status).json({ message: err.message, code: err.code, ...(err.errors ? { errors: err.errors } : {}) });
+    return res
+      .status(err.status)
+      .json({ ...(err.details || {}), message: err.message, code: err.code, ...(err.errors ? { errors: err.errors } : {}) });
   }
   if (err instanceof LeadNotFound) return res.status(404).json({ message: err.message, code: err.code });
   if (err instanceof StorageAccessDenied) return res.status(403).json({ message: err.message, code: err.code });
@@ -214,6 +228,17 @@ router.get('/registration/:registrationId', admissionLookupLimiter, noStore, asy
   }
 });
 
+// The dates a family can pick for the admission test. Dates only — never who
+// booked them. Cached briefly; the enquiry itself re-checks the date.
+router.get('/test-dates', async (_req, res) => {
+  try {
+    res.set('Cache-Control', 'public, max-age=60');
+    res.json(await getPublicCalendar('test'));
+  } catch (err) {
+    fail(res, err, 'Failed to load the test dates');
+  }
+});
+
 // ── Staff ───────────────────────────────────────────────────────────────────
 
 const staff = [authMiddleware, requireStaffPermission('enquiries.manage'), noStore];
@@ -233,6 +258,9 @@ router.get('/admin/meta', ...staff, async (req, res) => {
       staff: people.map((p: any) => ({ id: String(p._id), name: p.name, role: p.role })),
       // So the desk only offers Delete to staff the route below will accept.
       canDelete: await staffHolds(req, 'enquiries.delete'),
+      // The test and demo-class dates staff can book now, and what a message
+      // needs. Each is optional: the desk works without it if it cannot be read.
+      calendars: await calendarSummaries(),
     });
   } catch (err) {
     fail(res, err, 'Failed to load the admissions settings');
@@ -250,11 +278,29 @@ router.get('/admin/leads', ...staff, async (req, res) => {
   }
 });
 
+router.post('/admin/leads', ...staff, async (req, res) => {
+  try {
+    const result = await addStaffEnquiry(validateStaffEnquiry(req.body), actorOf(req));
+    res.status(result.created ? 201 : 200).json(result);
+  } catch (err) {
+    fail(res, err, 'Failed to add the enquiry');
+  }
+});
+
 router.get('/admin/leads/:leadId', ...staff, async (req, res) => {
   try {
     res.json(await getLead(req.params.leadId));
   } catch (err) {
     fail(res, err, 'Failed to load the lead');
+  }
+});
+
+router.patch('/admin/leads/:leadId/calendar-date', ...staff, async (req, res) => {
+  try {
+    const { kind, date } = parseCalendarDateChange(req.body);
+    res.json(await setCalendarDate(kind, req.params.leadId, date, actorOf(req)));
+  } catch (err) {
+    fail(res, err, 'Failed to set the date');
   }
 });
 
@@ -338,6 +384,29 @@ router.get('/admin/funnel', ...staff, async (req, res) => {
     res.json(await funnel(sessionOf(req.query.session)));
   } catch (err) {
     fail(res, err, 'Failed to load the funnel');
+  }
+});
+
+// The test and demo-class calendars. An unknown kind is a 404, before any read.
+const calendarKind = (req: Request, res: Response, next: NextFunction) => {
+  if (!isCalendarKind(req.params.kind)) return res.status(404).json({ message: 'Unknown calendar', code: 'CALENDAR_NOT_FOUND' });
+  next();
+};
+
+router.get('/admin/calendars/:kind', ...staff, calendarKind, async (req, res) => {
+  try {
+    res.json(await calendarView(req.params.kind as CalendarKind));
+  } catch (err) {
+    fail(res, err, 'Failed to load the dates');
+  }
+});
+
+router.put('/admin/calendars/:kind', ...staff, calendarKind, async (req, res) => {
+  try {
+    const kind = req.params.kind as CalendarKind;
+    res.json(await saveCalendar(kind, parseCalendar(kind, req.body), actorOf(req)));
+  } catch (err) {
+    fail(res, err, 'Failed to save the dates');
   }
 });
 

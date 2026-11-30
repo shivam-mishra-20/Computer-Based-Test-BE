@@ -20,12 +20,29 @@ import {
   parseOwner,
   parseRegistrationId,
   parseSeatRows,
+  parseCalendarDateChange,
   seatHoldDays,
   seatKey,
   seatsLeft,
   validateApplication,
   validateEnquiry,
+  validateStaffEnquiry,
 } from '../../src/services/admissions/admissionValidation';
+import {
+  calendarDefaults,
+  dateLabel,
+  isOfferedDate,
+  isValidYmd,
+  istNow,
+  parseCalendar,
+  publicCalendar,
+  readCalendar,
+  shortDateLabel,
+  timeLabel,
+  upcomingDates,
+  weekdayOf,
+  weekdaysText,
+} from '../../src/services/admissions/calendar';
 import { alertText, enquirySourceLabel } from '../../src/services/admissions/admissionAlerts';
 import { parseContactPurpose, parseLeadListQuery } from '../../src/services/agts/agtsValidation';
 import { staffLeadView } from '../../src/services/agts/leadService';
@@ -209,6 +226,104 @@ const application = {
   t.check('staff view says whether the link is live', view.application.linkActive === true);
   const expired = staffLeadView({ application: { tokenHash: 'f'.repeat(64), tokenExpiresAt: new Date(0), documents: [] } });
   t.check('staff view: an expired link is not live', expired.application.linkActive === false);
+}
+
+// ── Admission calendars: Sunday test + demo classes (worked out in IST) ─────
+{
+  const sched = (over: Record<string, unknown> = {}) => readCalendar('test', { ...calendarDefaults('test'), ...over }, {}, MONDAY);
+  const demo = (over: Record<string, unknown> = {}) => readCalendar('demo', { ...calendarDefaults('demo'), ...over }, {}, MONDAY);
+  const dates = (s = sched(), now = MONDAY, staff = false) => upcomingDates(s, now, { staff }).map((d) => d.date);
+  // Monday 30 Nov 2026, 15:30 IST.
+  const MONDAY = new Date('2026-11-30T10:00:00Z');
+  // Saturday 5 Dec, 23:30 IST — and one minute past Saturday midnight in IST,
+  // which is still Saturday evening in UTC.
+  const SAT_NIGHT = new Date('2026-12-05T18:00:00Z');
+  const SUN_0001 = new Date('2026-12-05T18:31:00Z');
+
+  t.check('IST: 18:31 UTC Saturday is already Sunday in India', istNow(SUN_0001).today === '2026-12-06' && istNow(SAT_NIGHT).today === '2026-12-05');
+  t.check(
+    'default: the next six Sundays',
+    JSON.stringify(dates()) === JSON.stringify(['2026-12-06', '2026-12-13', '2026-12-20', '2026-12-27', '2027-01-03', '2027-01-10']),
+  );
+  t.check('a family can still book this Sunday on Saturday night', dates(sched(), SAT_NIGHT)[0] === '2026-12-06');
+  const afterMidnight = dates(sched(), SUN_0001);
+  t.check('…but not once it is Sunday in India; still six dates', afterMidnight[0] === '2026-12-13' && afterMidnight.length === 6 && afterMidnight[5] === '2027-01-17');
+  t.check('staff can still book the test day itself', dates(sched(), SUN_0001, true)[0] === '2026-12-06');
+  const sameDay = sched({ sameDayBooking: true, time: '10:00' });
+  t.check('same-day booking is open until the reporting time', dates(sameDay, new Date('2026-12-06T04:29:00Z'))[0] === '2026-12-06');
+  t.check('…and closes at it', dates(sameDay, new Date('2026-12-06T04:30:00Z'))[0] === '2026-12-13');
+  const cancelled = dates(sched({ cancelled: [{ date: '2026-12-13', reason: 'Holiday' }] }));
+  t.check('a cancelled Sunday is skipped and another week takes its place', !cancelled.includes('2026-12-13') && cancelled.length === 6 && cancelled[5] === '2027-01-17');
+  const withExtra = upcomingDates(sched({ extraDates: ['2026-12-12'] }), MONDAY);
+  t.check('an extra date is offered and marked', withExtra.some((d) => d.date === '2026-12-12' && d.extra) && withExtra.length === 7);
+  t.check('dates stay in calendar order', withExtra.map((d) => d.date).join() === [...withExtra.map((d) => d.date)].sort().join());
+  t.check('switched off: no dates', dates(sched({ enabled: false })).length === 0);
+  t.check('another weekday can be chosen', dates(sched({ weekdays: [6] }))[0] === '2026-12-05');
+  t.check('count is honoured', dates(sched({ count: 2 })).length === 2);
+  t.check('only offered dates are accepted', isOfferedDate('2026-12-06', sched(), MONDAY) && !isOfferedDate('2026-12-07', sched(), MONDAY) && !isOfferedDate('2026-11-29', sched(), MONDAY));
+
+  const demoDates = dates(demo());
+  t.check('demo default: twelve dates, Monday to Saturday, from tomorrow', demoDates.length === 12 && demoDates[0] === '2026-12-01' && demoDates.every((d) => weekdayOf(d) !== 0));
+  t.check('demo: a chosen set of days', dates(demo({ weekdays: [1, 3, 5], count: 3 })).join() === '2026-12-02,2026-12-04,2026-12-07');
+  t.check('weekday wording', weekdaysText([0]) === 'every Sunday' && weekdaysText([1, 2, 3, 4, 5, 6]) === 'Monday to Saturday' && weekdaysText([1, 3, 5]) === 'Monday, Wednesday and Friday');
+
+  t.check('labels are fixed text', dateLabel('2026-12-06') === 'Sunday, 6 December 2026' && shortDateLabel('2026-12-06') === 'Sun, 6 Dec');
+  t.check('time labels', timeLabel('10:00') === '10:00 AM' && timeLabel('13:30') === '1:30 PM' && timeLabel('00:15') === '12:15 AM' && timeLabel('') === '');
+  t.check('impossible dates are not dates', !isValidYmd('2026-02-30') && !isValidYmd('2026-12-6') && isValidYmd('2028-02-29'));
+
+  const damaged = readCalendar('test', { weekdays: 'x', count: 99, time: '25:00', cancelled: 'nope', name: '' }, {}, MONDAY);
+  t.check('a damaged stored value falls back to defaults', damaged.weekdays.join() === '0' && damaged.count === 6 && damaged.time === '' && damaged.name === 'Scholarship Admission Test');
+  const bad = refused(() => parseCalendar('test', { time: '9am', count: 0, weekdays: [7], name: 'x', enabled: 'yes' }, MONDAY));
+  t.check('an admin save with bad fields is refused field by field', Boolean(bad?.time && bad?.count && bad?.weekdays && bad?.name && bad?.enabled));
+  t.check('at least one weekday is required', Boolean(refused(() => parseCalendar('demo', { weekdays: [] }, MONDAY))?.weekdays));
+  const pruned = parseCalendar(
+    'test',
+    { cancelled: [{ date: '2026-11-01', reason: 'old' }, { date: '2026-12-13', reason: 'Holiday' }, { date: '2026-12-13', reason: 'dup' }], extraDates: ['2026-11-02', '2026-12-12', '2026-12-12'] },
+    MONDAY,
+  );
+  t.check('past and repeated dates are dropped on save', pruned.cancelled.length === 1 && pruned.cancelled[0].reason === 'Holiday' && pruned.extraDates.join() === '2026-12-12');
+  t.check('a date more than a year out is refused', Boolean(refused(() => parseCalendar('test', { extraDates: ['2028-06-01'] }, MONDAY))?.['extraDates.0']));
+  const polluted = parseCalendar('test', JSON.parse('{"orgId":"x","__proto__":{"enabled":false}}'), MONDAY);
+  t.check('unknown fields and __proto__ are ignored', !('orgId' in polluted) && polluted.enabled === true);
+
+  const pub = publicCalendar(sched({ cancelled: [{ date: '2026-12-13', reason: 'Diwali' }], note: 'Bring a pen' }), MONDAY);
+  t.check('public view: dates and wording only', pub.enabled && pub.dates.length === 6 && !('cancelled' in pub) && !JSON.stringify(pub).includes('Diwali') && pub.note === 'Bring a pen' && pub.days === 'every Sunday');
+  t.check('public view: switched off when no date is left', publicCalendar(sched({ enabled: false }), MONDAY).enabled === false);
+}
+
+// ── Test date on the enquiry, and enquiries typed in by staff ───────────────
+{
+  t.check('enquiry: no test date is fine', validateEnquiry({ ...enquiry }).testDate === '');
+  t.check('enquiry: "later" means no date', validateEnquiry({ ...enquiry, testDate: 'later' }).testDate === '');
+  t.check('enquiry: a real date is kept', validateEnquiry({ ...enquiry, testDate: '2026-12-06' }).testDate === '2026-12-06');
+  t.check('enquiry: a malformed date is a field error', Boolean(refused(() => validateEnquiry({ ...enquiry, testDate: '2026-13-01' }))?.testDate));
+
+  const desk = { studentName: 'Diya Patel', classLevel: 9, phone: '9876500000', source: 'walk-in' };
+  const ok = validateStaffEnquiry({ ...desk, status: 'enrolled', orgId: 'evil', remark: '  Will visit Sunday  ' });
+  t.check('desk: minimal entry is accepted; parent name optional', ok.studentName === 'Diya Patel' && ok.guardianName === '' && ok.phoneNormalized === '9876500000');
+  t.check('desk: body cannot set status or orgId', !('status' in ok) && !('orgId' in ok));
+  t.check('desk: remark is trimmed', ok.remark === 'Will visit Sunday');
+  t.check('desk: consent and merge only when literally true', ok.consent === false && ok.merge === false && validateStaffEnquiry({ ...desk, consent: 'true', merge: 1 }).consent === false);
+  t.check('desk: consent recorded when ticked', validateStaffEnquiry({ ...desk, consent: true, merge: true }).consent === true);
+  t.check('desk: the source is required and closed', Boolean(refused(() => validateStaffEnquiry({ ...desk, source: '' }))?.source) && Boolean(refused(() => validateStaffEnquiry({ ...desk, source: 'enrollnow' }))?.source));
+  t.check('desk: a bad owner is refused', Boolean(refused(() => validateStaffEnquiry({ ...desk, owner: 'admin' }))?.owner) && validateStaffEnquiry({ ...desk, owner: 'me' }).owner === 'me');
+  t.check('desk: a follow-up in the past is refused', Boolean(refused(() => validateStaffEnquiry({ ...desk, followUpAt: '2020-01-01' }))?.followUpAt));
+  t.check('desk: class 11 still needs a stream', Boolean(refused(() => validateStaffEnquiry({ ...desk, classLevel: 11 }))?.stream));
+  t.check('desk: the phone must be a mobile number', Boolean(refused(() => validateStaffEnquiry({ ...desk, phone: '12345' }))?.phone));
+
+  t.check('date change: empty clears; the calendar is required', parseCalendarDateChange({ kind: 'demo', date: '' }).date === '' && Boolean(refused(() => parseCalendarDateChange({ kind: 'party', date: '' }))?.kind));
+  t.check('date change: junk refused', Boolean(refused(() => parseCalendarDateChange({ kind: 'test', date: 'sunday' }))?.date));
+  t.check('desk: demo date read too', validateStaffEnquiry({ ...desk, demoDate: '2026-12-02' }).demoDate === '2026-12-02' && Boolean(refused(() => validateStaffEnquiry({ ...desk, demoDate: 'x' }))?.demoDate));
+  t.check('application: demo date optional, format checked', validateApplication({ ...application }).demoDate === '' && Boolean(refused(() => validateApplication({ ...application, demoDate: '2026/12/02' }))?.demoDate));
+  const appAlert = alertText('application', { _id: 'x', student: { name: 'Diya Patel' }, admission: { classLevel: 9 }, demoDate: '2026-12-02' });
+  t.check('application alert mentions the demo class date', appAlert.body.includes('Demo class chosen: Wed, 2 Dec'));
+
+  t.check('list filter: upcoming / a date / none', parseLeadListQuery({ testDate: 'upcoming' }).testDate === 'upcoming' && parseLeadListQuery({ testDate: '2026-12-06' }).testDate === '2026-12-06' && parseLeadListQuery({ testDate: 'none' }).testDate === 'none');
+  t.check('list filter: junk test date ignored', parseLeadListQuery({ testDate: '$ne' }).testDate === undefined && parseLeadListQuery({ channel: 'desk' }).channel === 'desk');
+
+  const withDate = alertText('enquiry', { _id: 'x', student: { name: 'Diya Patel' }, admission: { classLevel: 9 }, testDate: '2026-12-06' }, enquirySourceLabel('enrollnow'));
+  t.check('alert mentions the chosen test date', withDate.body.includes('Sun, 6 Dec') && !withDate.body.includes('Patel'));
+  t.check('desk sources have labels', enquirySourceLabel('walk-in') === 'walk-in' && enquirySourceLabel('phone-call') === 'phone call');
 }
 
 t.report();

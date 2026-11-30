@@ -30,7 +30,9 @@ import {
   cleanText,
   normalizeIndianMobile,
   parseAttribution,
+  parseFollowUp,
 } from '../agts/agtsValidation';
+import { isCalendarKind, readCalendarDate, type CalendarKind } from './calendar';
 
 export { AgtsValidationError as AdmissionValidationError };
 
@@ -44,6 +46,18 @@ export const needsStream = (classLevel: number) => (STREAM_CLASS_LEVELS as reado
 /** Where on the website an enquiry came from. Closed, so reports stay comparable. */
 export const ENQUIRY_SOURCES = ['enrollnow', 'enquiry-page', 'home', 'marketing-hub', 'admissions-page', 'agts-result', 'other'] as const;
 export type EnquirySource = (typeof ENQUIRY_SOURCES)[number];
+
+/**
+ * How an enquiry a staff member types in reached the institute. Kept apart
+ * from ENQUIRY_SOURCES so the public form can never claim to be a walk-in,
+ * and a desk entry can never pass for a website one.
+ */
+export const STAFF_ENQUIRY_SOURCES = ['walk-in', 'phone-call', 'whatsapp', 'reference', 'social-media', 'event', 'offline-other'] as const;
+export type StaffEnquirySource = (typeof STAFF_ENQUIRY_SOURCES)[number];
+
+/** Bump when the staff wording changes. */
+export const STAFF_CONSENT_VERSION = 'desk-2026-11-30';
+export const STAFF_CONSENT_TEXT = 'Recorded by staff: the family agreed to be contacted by phone, SMS or WhatsApp about admission.';
 
 /** Bump when the wording on the form changes. */
 export const ENQUIRY_CONSENT_VERSION = '2026-10-25';
@@ -161,6 +175,11 @@ export interface EnquiryInput {
   source: EnquirySource;
   consent: true;
   attribution: Touch | null;
+  /**
+   * The admission test date the family picked (`YYYY-MM-DD`), or ''. Only the
+   * format is checked here; the service checks it is a date still on offer.
+   */
+  testDate: string;
 }
 
 export function validateEnquiry(body: unknown): EnquiryInput {
@@ -176,6 +195,7 @@ export function validateEnquiry(body: unknown): EnquiryInput {
   const school = cleanText(src.school, 120);
   const message = cleanText(src.message, 500);
   const source = (pick(src.source, ENQUIRY_SOURCES) || 'other') as EnquirySource;
+  const testDate = readCalendarDate(src.testDate, errors, 'testDate');
 
   // Consent must be the boolean `true`, not a truthy string a script might send.
   if (src.consent !== true) errors.consent = 'Please agree to be contacted about the admission';
@@ -196,7 +216,110 @@ export function validateEnquiry(body: unknown): EnquiryInput {
     source,
     consent: true,
     attribution: parseAttribution(src.attribution ?? src.utm),
+    testDate,
   };
+}
+
+// ── Enquiry typed in by staff (walk-in, phone call, reference) ──────────────
+
+export interface StaffEnquiryInput {
+  studentName: string;
+  classLevel: number;
+  stream: string;
+  board: string;
+  school: string;
+  guardianName: string;
+  phone: string;
+  phoneNormalized: string;
+  email: string;
+  /** What the family asked, in their words. */
+  message: string;
+  source: StaffEnquirySource;
+  /** The staff member's own remark, saved as a remark on the family. */
+  remark: string;
+  followUpAt: Date | null;
+  /** '' = leave as is (nobody, for a new family); 'me', 'none' or a user id. */
+  owner: string;
+  testDate: string;
+  demoDate: string;
+  /** The family agreed to be contacted. Recorded only when true. */
+  consent: boolean;
+  /** The number is already on the desk and staff chose to add this enquiry to that family. */
+  merge: boolean;
+}
+
+/**
+ * The same rules as the website form, with what a desk entry needs on top:
+ * how the family reached us, the staff member's remark, a follow-up date and
+ * who handles it. The parent's name is optional here — a student who walks
+ * in alone still gets recorded.
+ */
+export function validateStaffEnquiry(body: unknown, now = new Date()): StaffEnquiryInput {
+  const src = asObject(body);
+  const errors: Errors = {};
+
+  const studentName = readName(src.studentName, 'studentName', 'Student name', errors);
+  const { classLevel, stream } = readClassAndStream(src, errors);
+  const guardianName = readName(src.guardianName, 'guardianName', 'Parent/guardian name', errors, false);
+  const phone = readPhone(src.phone, 'phone', errors);
+  const email = readEmail(src.email, 'email', errors);
+  const board = readBoard(src.board, 'board', errors);
+  const school = cleanText(src.school, 120);
+  const message = cleanText(src.message, 500);
+  const remark = cleanText(src.remark, 2000);
+
+  const source = pick(src.source, STAFF_ENQUIRY_SOURCES) as StaffEnquirySource | '';
+  if (!source) errors.source = 'Choose how the family reached us';
+
+  let followUpAt: Date | null = null;
+  try {
+    followUpAt = parseFollowUp(src.followUpAt, now);
+  } catch (err) {
+    if (err instanceof AgtsValidationError) Object.assign(errors, err.errors);
+    else throw err;
+  }
+
+  const ownerRaw = cleanText(src.owner, 30);
+  if (ownerRaw && ownerRaw !== 'me' && ownerRaw !== 'none' && !/^[a-f0-9]{24}$/i.test(ownerRaw)) {
+    errors.owner = 'Choose a staff member, yourself, or nobody';
+  }
+
+  const testDate = readCalendarDate(src.testDate, errors, 'testDate');
+  const demoDate = readCalendarDate(src.demoDate, errors, 'demoDate');
+
+  if (Object.keys(errors).length) throw new AgtsValidationError(errors);
+
+  return {
+    studentName,
+    classLevel,
+    stream,
+    board,
+    school,
+    guardianName,
+    phone,
+    phoneNormalized: phone,
+    email,
+    message,
+    source: source as StaffEnquirySource,
+    remark,
+    followUpAt,
+    owner: ownerRaw,
+    testDate,
+    demoDate,
+    consent: src.consent === true,
+    merge: src.merge === true,
+  };
+}
+
+/** Booking, moving or clearing a family's test or demo-class date from the desk. */
+export function parseCalendarDateChange(body: unknown): { kind: CalendarKind; date: string } {
+  const src = asObject(body);
+  const errors: Errors = {};
+  const kind = cleanText(src.kind, 10);
+  if (!isCalendarKind(kind)) errors.kind = 'Choose the test or a demo class';
+  const date = readCalendarDate(src.date, errors, 'date');
+  if (Object.keys(errors).length) throw new AgtsValidationError(errors);
+  return { kind: kind as CalendarKind, date };
 }
 
 // ── Application (the personal link) ─────────────────────────────────────────
@@ -205,6 +328,8 @@ export interface ApplicationInput {
   classLevel: number;
   stream: string;
   data: ApplicationData;
+  /** The demo class date the family picked on the form (`YYYY-MM-DD`), or ''. The service checks it is on offer. */
+  demoDate: string;
 }
 
 function readMark(value: unknown, field: string, errors: Errors): SubjectMark | undefined {
@@ -320,6 +445,8 @@ export function validateApplication(body: unknown, now = new Date()): Applicatio
   const pincode = cleanText(address.pincode, 10).replace(/\s/g, '');
   if (pincode && !/^[1-9]\d{5}$/.test(pincode)) errors['address.pincode'] = 'Enter a 6-digit PIN code';
 
+  const demoDate = readCalendarDate(src.demoDate, errors, 'demoDate');
+
   if (src.consent !== true) errors.consent = 'Please confirm the details and agree to their use for this admission';
 
   if (Object.keys(errors).length) throw new AgtsValidationError(errors);
@@ -327,6 +454,7 @@ export function validateApplication(body: unknown, now = new Date()): Applicatio
   return {
     classLevel,
     stream,
+    demoDate,
     data: {
       student: {
         name,

@@ -16,6 +16,7 @@
 import User from '../../models/User';
 import { requireTenantScope } from '../../core/tenancy';
 import { createAndSendNotification } from '../notificationService';
+import { shortDateLabel } from './calendar';
 
 export type AdmissionAlertKind = 'enquiry' | 'agts_registration' | 'guidance' | 'application';
 
@@ -24,6 +25,10 @@ export interface AdmissionAlertLead {
   student?: { name?: string; classLevel?: number };
   admission?: { classLevel?: number; stream?: string };
   owner?: { id?: unknown };
+  /** The admission test date the family picked with this enquiry (`YYYY-MM-DD`). */
+  testDate?: string;
+  /** The demo class date the family picked on the application form (`YYYY-MM-DD`). */
+  demoDate?: string;
 }
 
 const firstName = (name?: string) => String(name || 'A family').trim().split(/\s+/)[0] || 'A family';
@@ -40,14 +45,21 @@ function describe(lead: AdmissionAlertLead): string {
 export function alertText(kind: AdmissionAlertKind, lead: AdmissionAlertLead, detail = ''): { title: string; body: string } {
   const who = describe(lead);
   switch (kind) {
-    case 'enquiry':
-      return { title: 'New admission enquiry', body: `${who}${detail ? ` — from the ${detail}` : ''}. Call within one working day.` };
+    case 'enquiry': {
+      const test = lead.testDate ? shortDateLabel(lead.testDate) : '';
+      return {
+        title: 'New admission enquiry',
+        body: `${who}${detail ? ` — from the ${detail}` : ''}.${test ? ` Test date chosen: ${test}.` : ''} Call within one working day.`,
+      };
+    }
     case 'agts_registration':
       return { title: 'New AGTS registration', body: `${who} started AGTS.` };
     case 'guidance':
       return { title: 'Guidance call requested', body: `${who} asked for academic guidance${detail ? ` (${detail})` : ''}.` };
-    case 'application':
-      return { title: 'Application submitted', body: `${who} submitted the admission application.` };
+    case 'application': {
+      const demo = lead.demoDate ? shortDateLabel(lead.demoDate) : '';
+      return { title: 'Application submitted', body: `${who} submitted the admission application.${demo ? ` Demo class chosen: ${demo}.` : ''}` };
+    }
     default:
       return { title: 'Admissions update', body: who };
   }
@@ -60,6 +72,14 @@ const SOURCE_LABELS: Record<string, string> = {
   'marketing-hub': 'marketing hub',
   'admissions-page': 'admissions page',
   'agts-result': 'AGTS result page',
+  // Entered at the desk by staff (STAFF_ENQUIRY_SOURCES).
+  'walk-in': 'walk-in',
+  'phone-call': 'phone call',
+  whatsapp: 'WhatsApp message',
+  reference: 'reference',
+  'social-media': 'social media',
+  event: 'seminar or event',
+  'offline-other': 'desk',
 };
 
 export const enquirySourceLabel = (source?: string) => SOURCE_LABELS[String(source || '')] || 'website';

@@ -31,10 +31,15 @@ import { resolveStudentClassAndBatch, takenAnywhere } from '../../controllers/us
 import { logAudit } from '../../utils/logger';
 import { findScopedLead, staffLeadView, upsertLeadByPhone, type Actor } from '../agts/leadService';
 import { enquirySourceLabel, notifyAdmissionsStaff } from './admissionAlerts';
+import { calendarBookingField, dateLabel, isOfferedDate, publicCalendar, type CalendarKind } from './calendar';
+import { getCalendar } from './calendarService';
 import {
   APPLICATION_CONSENT_VERSION,
+  AdmissionValidationError,
   ENQUIRY_CONSENT_TEXT,
   ENQUIRY_CONSENT_VERSION,
+  STAFF_CONSENT_TEXT,
+  STAFF_CONSENT_VERSION,
   currentAdmissionSession,
   generatePassword,
   generateRegistrationId,
@@ -49,6 +54,7 @@ import {
   type EnrolmentInput,
   type OfferInput,
   type SeatRow,
+  type StaffEnquiryInput,
 } from './admissionValidation';
 
 export class AdmissionError extends Error {
@@ -57,6 +63,8 @@ export class AdmissionError extends Error {
     public readonly code: string,
     message: string,
     public readonly errors?: Record<string, string>,
+    /** Extra fields for the response body (e.g. which family a duplicate number belongs to). */
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'AdmissionError';
@@ -89,6 +97,16 @@ function pushNote(lead: ILead, text: string, at: Date, actor?: Actor) {
   if (lead.notes.length > 500) lead.notes.splice(0, lead.notes.length - 500);
 }
 
+/** A staff member's own remark: a note marked as such, and the list's "latest remark". */
+function pushRemark(lead: ILead, text: string, at: Date, actor: Actor) {
+  lead.notes.push({ text: text.slice(0, 2000), at, by: actorId(actor), byName: actorName(actor), kind: 'remark' });
+  lead.set('lastRemark', { text: text.slice(0, 300), at, byName: actorName(actor) });
+  if (lead.notes.length > 500) lead.notes.splice(0, lead.notes.length - 500);
+}
+
+const testDateRefused = () =>
+  new AdmissionValidationError({ testDate: 'That test date is no longer available. Please choose another date.' });
+
 const classLabel = (classLevel?: number, stream?: string) =>
   classLevel ? `Class ${classLevel}${stream ? ` ${stream}` : ''}` : 'class not chosen';
 
@@ -100,11 +118,17 @@ const classLabel = (classLevel?: number, stream?: string) =>
  * phone number whether that family has been in touch.
  */
 export async function submitEnquiry(input: EnquiryInput, now = new Date()): Promise<{ received: true }> {
+  // A date the page offered may have closed while the family was typing
+  // (Saturday night). Refuse it as a field error, so the form asks again
+  // rather than booking a test that has already happened.
+  if (input.testDate && !isOfferedDate(input.testDate, await getCalendar('test', now), now)) throw testDateRefused();
+
   const session = currentAdmissionSession();
   const existing = await Lead.findOne({ ...requireTenantScope('admissions:enquiry'), phoneNormalized: input.phoneNormalized })
     .select('status')
     .lean();
   const keepTarget = Boolean(existing && IN_APPLICATION.includes(existing.status as LeadStatus));
+  const testLabel = input.testDate ? dateLabel(input.testDate) : '';
 
   const touch = input.attribution ? { ...input.attribution, capturedAt: now } : null;
   const set: Record<string, unknown> = {
@@ -123,6 +147,8 @@ export async function submitEnquiry(input: EnquiryInput, now = new Date()): Prom
     });
     if (input.school) set['student.school'] = input.school;
     if (input.board) set['student.board'] = input.board;
+    // The newest choice wins: a family that enquires again with another date has moved it.
+    if (input.testDate) set.testBooking = { date: input.testDate, bookedAt: now, by: 'family', byName: '' };
   }
   if (input.message) set['enquiry.message'] = input.message;
   if (input.email) set.email = input.email;
@@ -141,25 +167,208 @@ export async function submitEnquiry(input: EnquiryInput, now = new Date()): Prom
     $inc: { 'enquiry.count': 1 },
     $addToSet: { channels: 'enquiry', studentNames: input.studentName },
   };
-  // A family already applying keeps its application's student and class; the
-  // new enquiry (often a sibling) is written down for staff instead.
+  // A family already applying keeps its application's student, class and test
+  // date; the new enquiry (often a sibling) is written down for staff instead.
+  const notes: string[] = [];
   if (keepTarget) {
-    update.$push = {
-      notes: {
-        text: `Website enquiry (${enquirySourceLabel(input.source)}) for ${input.studentName}, ${classLabel(input.classLevel, input.stream)}${input.message ? `: “${input.message}”` : ''}`,
-        at: now,
-        byName: 'System',
-      },
-    };
+    notes.push(
+      `Website enquiry (${enquirySourceLabel(input.source)}) for ${input.studentName}, ${classLabel(input.classLevel, input.stream)}${input.message ? `: “${input.message}”` : ''}${testLabel ? ` — asked for the test on ${testLabel}` : ''}`,
+    );
+  } else if (testLabel) {
+    notes.push(`Test date chosen on the website: ${testLabel}`);
   }
+  if (notes.length) update.$push = { notes: { $each: notes.map((text) => ({ text: text.slice(0, 2000), at: now, byName: 'System' })) } };
 
   const { lead } = await upsertLeadByPhone(input.phoneNormalized, update);
   void notifyAdmissionsStaff(
     'enquiry',
-    { _id: lead._id, student: { name: input.studentName }, admission: { classLevel: input.classLevel, stream: input.stream }, owner: lead.owner },
+    {
+      _id: lead._id,
+      student: { name: input.studentName },
+      admission: { classLevel: input.classLevel, stream: input.stream },
+      owner: lead.owner,
+      testDate: input.testDate || undefined,
+    },
     enquirySourceLabel(input.source),
   );
+  // Always the same answer: anything that differed by family would tell a
+  // stranger whether this number is already known (or already applying).
   return { received: true };
+}
+
+// ── Staff: an enquiry typed in at the desk ──────────────────────────────────
+
+/** A staff member of this institute, by id (or the actor for 'me'). */
+async function resolveStaffOwner(owner: string, actor: Actor) {
+  const id = owner === 'me' ? actor.id : owner;
+  const user =
+    id && Types.ObjectId.isValid(id)
+      ? await User.findOne({ _id: new Types.ObjectId(id), ...requireTenantScope('admissions:owner'), role: { $nin: ['student', 'parent'] } })
+          .select('name')
+          .lean()
+      : null;
+  if (!user) throw new AdmissionError(400, 'OWNER_INVALID', 'Choose a staff member of this institute.', { owner: 'Not a staff member' });
+  return { id: user._id as Types.ObjectId, name: String((user as any).name || '').slice(0, 80) };
+}
+
+/** Who the family is, in a line — for the "already on the desk" answer. Staff only. */
+const existingSummary = (lead: Pick<ILead, '_id' | 'student' | 'guardian' | 'status' | 'admission'>) => ({
+  id: String(lead._id),
+  studentName: lead.student?.name || '',
+  guardianName: lead.guardian?.name || '',
+  status: lead.status,
+  classLevel: lead.admission?.classLevel ?? null,
+  stream: lead.admission?.stream || '',
+});
+
+/**
+ * A walk-in, a phone call or a reference, recorded by a staff member.
+ *
+ * A number already on the desk is answered with 409 and the family it belongs
+ * to, so the staff member can open that record instead of creating a second
+ * one (there is one lead per phone). With `merge`, the enquiry is added to
+ * that family under the same rules as a website enquiry: the student and
+ * class are updated unless the family has already applied, in which case it
+ * is written down as a note. A family that had been closed is reopened —
+ * they came back.
+ *
+ * The staff member is named on the history, the remark and the booking. No
+ * staff alert is sent: the person who would be told is the one typing.
+ */
+export async function addStaffEnquiry(input: StaffEnquiryInput, actor: Actor, now = new Date()) {
+  const scope = requireTenantScope('admissions:desk-enquiry');
+  const refused: Record<string, string> = {};
+  if (input.testDate && !isOfferedDate(input.testDate, await getCalendar('test', now), now, { staff: true })) refused.testDate = 'Choose one of the scheduled test dates.';
+  if (input.demoDate && !isOfferedDate(input.demoDate, await getCalendar('demo', now), now, { staff: true })) refused.demoDate = 'Choose one of the scheduled demo class dates.';
+  if (Object.keys(refused).length) throw new AdmissionValidationError(refused);
+  const owner = input.owner && input.owner !== 'none' ? await resolveStaffOwner(input.owner, actor) : null;
+
+  const sourceLabel = enquirySourceLabel(input.source);
+  const by = actorId(actor);
+  const byName = actorName(actor);
+  const testLabel = input.testDate ? dateLabel(input.testDate) : '';
+  const demoLabel = input.demoDate ? dateLabel(input.demoDate) : '';
+  const consent = input.consent
+    ? { contact: true, version: STAFF_CONSENT_VERSION, text: STAFF_CONSENT_TEXT, grantedAt: now, channel: 'desk' }
+    : null;
+
+  let lead = await Lead.findOne({ ...scope, phoneNormalized: input.phoneNormalized });
+  if (lead && !input.merge) {
+    throw new AdmissionError(409, 'LEAD_EXISTS', 'This phone number is already on the admissions desk.', undefined, { existing: existingSummary(lead) });
+  }
+
+  if (!lead) {
+    const notes: ILead['notes'] = [];
+    if (input.message) notes.push({ text: `Family asked: “${input.message}”`, at: now, by, byName });
+    if (testLabel) notes.push({ text: `Test date booked: ${testLabel}`, at: now, by, byName });
+    if (demoLabel) notes.push({ text: `Demo class booked: ${demoLabel}`, at: now, by, byName });
+    if (input.remark) notes.push({ text: input.remark, at: now, by, byName, kind: 'remark' });
+    try {
+      lead = await Lead.create({
+        phone: input.phone,
+        phoneNormalized: input.phoneNormalized,
+        email: input.email,
+        student: { name: input.studentName, school: input.school, board: input.board },
+        studentNames: [input.studentName],
+        guardian: { name: input.guardianName },
+        channels: ['desk'],
+        consent: consent || { contact: false },
+        status: 'new',
+        statusHistory: [{ to: 'new', at: now, by, byName, note: `Enquiry added at the desk (${sourceLabel})` }],
+        notes,
+        admission: { session: currentAdmissionSession(), classLevel: input.classLevel, stream: input.stream },
+        owner: owner ? { id: owner.id, name: owner.name } : undefined,
+        enquiry: { count: 1, firstAt: now, lastAt: now, source: input.source, ...(input.message ? { message: input.message } : {}) },
+        followUpAt: input.followUpAt,
+        ...(input.testDate ? { testBooking: { date: input.testDate, bookedAt: now, by: 'staff', byName } } : {}),
+        ...(input.demoDate ? { demoBooking: { date: input.demoDate, bookedAt: now, by: 'staff', byName } } : {}),
+        ...(input.remark ? { lastRemark: { text: input.remark.slice(0, 300), at: now, byName } } : {}),
+      });
+      await logAudit(actor.id, 'admissions.lead.create', String(lead._id), { source: input.source });
+      return { created: true, lead: staffLeadView(lead) };
+    } catch (err: any) {
+      // Someone saved the same number a moment ago.
+      if (err?.code !== 11000) throw err;
+      lead = await Lead.findOne({ ...scope, phoneNormalized: input.phoneNormalized });
+      if (!lead) throw err;
+      if (!input.merge) {
+        throw new AdmissionError(409, 'LEAD_EXISTS', 'This phone number is already on the admissions desk.', undefined, { existing: existingSummary(lead) });
+      }
+    }
+  }
+
+  // ── Add this enquiry to the family already on the desk ──
+  const keepTarget = IN_APPLICATION.includes(lead.status);
+  lead.phone = input.phone;
+  if (input.email) lead.email = input.email;
+  if (!keepTarget) {
+    lead.set('student.name', input.studentName);
+    if (input.guardianName) lead.set('guardian.name', input.guardianName);
+    if (input.school) lead.set('student.school', input.school);
+    if (input.board) lead.set('student.board', input.board);
+    lead.set('admission', { session: currentAdmissionSession(), classLevel: input.classLevel, stream: input.stream });
+  }
+  if (!lead.studentNames.includes(input.studentName)) lead.studentNames.push(input.studentName);
+  if (!lead.channels.includes('desk')) lead.channels.push('desk');
+  lead.set('enquiry.count', (lead.enquiry?.count || 0) + 1);
+  lead.set('enquiry.lastAt', now);
+  if (!lead.enquiry?.firstAt) lead.set('enquiry.firstAt', now);
+  lead.set('enquiry.source', input.source);
+  if (input.message) lead.set('enquiry.message', input.message);
+  if (consent) lead.set('consent', consent);
+  if (lead.status === 'lost') pushHistory(lead, 'contacted', now, `Reopened: new enquiry at the desk (${sourceLabel})`, actor);
+
+  pushNote(
+    lead,
+    keepTarget
+      ? `Enquiry at the desk (${sourceLabel}) for ${input.studentName}, ${classLabel(input.classLevel, input.stream)}${input.message ? `: “${input.message}”` : ''}`
+      : `Enquiry added at the desk (${sourceLabel})${input.message ? `: “${input.message}”` : ''}`,
+    now,
+    actor,
+  );
+  // A family already applying keeps its own bookings; a sibling's dates go in the note above.
+  if (input.testDate && !keepTarget) {
+    lead.set('testBooking', { date: input.testDate, bookedAt: now, by: 'staff', byName });
+    pushNote(lead, `Test date booked: ${testLabel}`, now, actor);
+  }
+  if (input.demoDate && !keepTarget) {
+    lead.set('demoBooking', { date: input.demoDate, bookedAt: now, by: 'staff', byName });
+    pushNote(lead, `Demo class booked: ${demoLabel}`, now, actor);
+  }
+  if (keepTarget && (testLabel || demoLabel)) {
+    pushNote(lead, `Dates asked for ${input.studentName}:${testLabel ? ` test ${testLabel}` : ''}${demoLabel ? `${testLabel ? ',' : ''} demo class ${demoLabel}` : ''}`, now, actor);
+  }
+  if (input.remark) pushRemark(lead, input.remark, now, actor);
+  if (input.followUpAt) lead.followUpAt = input.followUpAt;
+  if (owner) lead.set('owner', { id: owner.id, name: owner.name });
+
+  await lead.save();
+  await logAudit(actor.id, 'admissions.lead.desk-enquiry', String(lead._id), { source: input.source, merged: true });
+  return { created: false, lead: staffLeadView(lead) };
+}
+
+const CALENDAR_WORDS: Record<CalendarKind, string> = { test: 'Test date', demo: 'Demo class' };
+
+/** Book, move or clear a family's test or demo-class date. Staff may book today itself. */
+export async function setCalendarDate(kind: CalendarKind, leadId: string, date: string, actor: Actor, now = new Date()) {
+  const lead = await findScopedLead(leadId);
+  const field = calendarBookingField(kind);
+  const previous = (lead.get(`${field}.date`) as string) || '';
+  if (date === previous) return staffLeadView(lead);
+  if (date && !isOfferedDate(date, await getCalendar(kind, now), now, { staff: true })) {
+    throw new AdmissionValidationError({ date: `Choose one of the scheduled ${kind === 'test' ? 'test' : 'demo class'} dates.` });
+  }
+  const word = CALENDAR_WORDS[kind];
+  if (date) {
+    lead.set(field, { date, bookedAt: now, by: 'staff', byName: actorName(actor) });
+    pushNote(lead, previous ? `${word} moved from ${dateLabel(previous)} to ${dateLabel(date)}` : `${word} booked: ${dateLabel(date)}`, now, actor);
+  } else {
+    lead.set(field, undefined);
+    pushNote(lead, `${word} cleared (was ${dateLabel(previous)})`, now, actor);
+  }
+  await lead.save();
+  await logAudit(actor.id, `admissions.lead.${kind}-date`, String(lead._id), { from: previous || null, to: date || null });
+  return staffLeadView(lead);
 }
 
 // ── Staff: the personal application link ────────────────────────────────────
@@ -229,11 +438,24 @@ export function applicationView(lead: ILead) {
     offer: offered && lead.offer?.offeredAt
       ? { classLevel: lead.offer.classLevel, stream: lead.offer.stream || '', batch: lead.offer.batch || '', feeNote: lead.offer.feeNote || '', holdUntil: lead.offer.holdUntil || null }
       : null,
+    // The family's own demo-class booking (theirs to see: this is behind their link).
+    demoDate: lead.demoBooking?.date || '',
   };
 }
 
+/**
+ * The view plus the demo-class dates the form can offer. The dates are
+ * optional: if the calendar cannot be read the form simply shows no choice.
+ */
+async function applicationResponse(lead: ILead, now: Date) {
+  const demoCalendar = await getCalendar('demo', now)
+    .then((settings) => publicCalendar(settings, now))
+    .catch(() => null);
+  return { ...applicationView(lead), demoCalendar };
+}
+
 export async function getApplication(token: string, now = new Date()) {
-  return applicationView(await findLeadByToken(token, now));
+  return applicationResponse(await findLeadByToken(token, now), now);
 }
 
 async function uniqueRegistrationId(session: string, classLevel: number): Promise<string> {
@@ -253,6 +475,15 @@ export async function submitApplication(token: string, input: ApplicationInput, 
   const session = lead.admission?.session || currentAdmissionSession();
   const { data } = input;
 
+  // The demo class date: '' leaves any booking as it is (the form shows the
+  // current one). A NEW date must still be on offer — it may have closed while
+  // the family was filling the form.
+  const previousDemo = lead.demoBooking?.date || '';
+  const demoDate = input.demoDate && input.demoDate !== previousDemo ? input.demoDate : '';
+  if (demoDate && !isOfferedDate(demoDate, await getCalendar('demo', now), now)) {
+    throw new AdmissionValidationError({ demoDate: 'That demo class date is no longer available. Please choose another date.' });
+  }
+
   lead.application.data = data;
   lead.application.submittedAt = now;
   lead.application.consentAt = now;
@@ -269,6 +500,16 @@ export async function submitApplication(token: string, input: ApplicationInput, 
 
   if (PRE_APPLIED.includes(lead.status)) pushHistory(lead, 'applied', now, 'Application submitted');
   pushNote(lead, first ? `Application submitted — ${classLabel(input.classLevel, input.stream)}` : 'Application updated by the family', now);
+  if (demoDate) {
+    lead.set('demoBooking', { date: demoDate, bookedAt: now, by: 'family', byName: '' });
+    pushNote(
+      lead,
+      previousDemo
+        ? `Demo class moved by the family from ${dateLabel(previousDemo)} to ${dateLabel(demoDate)}`
+        : `Demo class chosen on the application form: ${dateLabel(demoDate)}`,
+      now,
+    );
+  }
 
   try {
     await lead.save();
@@ -278,8 +519,16 @@ export async function submitApplication(token: string, input: ApplicationInput, 
     lead.application.registrationId = await uniqueRegistrationId(session, input.classLevel);
     await lead.save();
   }
-  if (first) void notifyAdmissionsStaff('application', lead);
-  return applicationView(lead);
+  if (first) {
+    void notifyAdmissionsStaff('application', {
+      _id: lead._id,
+      student: lead.student,
+      admission: lead.admission,
+      owner: lead.owner,
+      demoDate: lead.demoBooking?.date || undefined,
+    });
+  }
+  return applicationResponse(lead, now);
 }
 
 export interface UploadedFile {
@@ -359,13 +608,9 @@ export async function assignOwner(leadId: string, owner: 'me' | 'none' | string,
     lead.set('owner', { id: null, name: '' });
     pushNote(lead, 'Owner cleared', now, actor);
   } else {
-    const id = owner === 'me' ? actor.id : owner;
-    const user = id && Types.ObjectId.isValid(id)
-      ? await User.findOne({ _id: new Types.ObjectId(id), ...requireTenantScope('admissions:owner'), role: { $nin: ['student', 'parent'] } }).select('name').lean()
-      : null;
-    if (!user) throw new AdmissionError(400, 'OWNER_INVALID', 'Choose a staff member of this institute.', { owner: 'Not a staff member' });
-    lead.set('owner', { id: user._id, name: String((user as any).name || '').slice(0, 80) });
-    pushNote(lead, `Owner set to ${(user as any).name || 'staff member'}`, now, actor);
+    const user = await resolveStaffOwner(owner, actor);
+    lead.set('owner', { id: user.id, name: user.name });
+    pushNote(lead, `Owner set to ${user.name || 'staff member'}`, now, actor);
   }
   await lead.save();
   await logAudit(actor.id, 'admissions.lead.owner', String(lead._id), { owner: lead.owner?.id ? String(lead.owner.id) : null });

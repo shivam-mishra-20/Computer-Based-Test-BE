@@ -42,7 +42,8 @@ export const LEAD_STATUSES = [
 ] as const;
 export type LeadStatus = (typeof LEAD_STATUSES)[number];
 
-export const LEAD_CHANNELS = ['agts', 'enquiry', 'application'] as const;
+// `desk`: entered by staff for a walk-in, a phone call or a reference.
+export const LEAD_CHANNELS = ['agts', 'enquiry', 'application', 'desk'] as const;
 export type LeadChannel = (typeof LEAD_CHANNELS)[number];
 
 export const ADMISSION_STREAMS = ['Science', 'Commerce'] as const;
@@ -52,6 +53,11 @@ export const DOCUMENT_KINDS = ['report_card', 'photo', 'birth_certificate', 'tra
 export const PAYMENT_MODES = ['cash', 'upi', 'bank_transfer', 'cheque', 'card', 'other'] as const;
 
 export const CONTACT_CHANNELS = ['call', 'whatsapp', 'email', 'in_person', 'other'] as const;
+
+/** `remark`: a note a staff member wrote. Notes without a kind were written by the system (or predate this). */
+export const NOTE_KINDS = ['remark'] as const;
+/** Who booked a test or demo-class date: the family (website / application form), or a staff member. */
+export const TEST_BOOKED_BY = ['family', 'staff'] as const;
 export type ContactChannel = (typeof CONTACT_CHANNELS)[number];
 
 export interface Touch {
@@ -137,7 +143,13 @@ export interface ILead extends Document {
   attribution: { first?: Touch; last?: Touch };
   status: LeadStatus;
   statusHistory: Array<{ from?: string; to: string; at: Date; by?: Types.ObjectId; byName?: string; note?: string; automatic?: boolean }>;
-  notes: Array<{ _id?: Types.ObjectId; text: string; at: Date; by?: Types.ObjectId; byName?: string }>;
+  notes: Array<{ _id?: Types.ObjectId; text: string; at: Date; by?: Types.ObjectId; byName?: string; kind?: string }>;
+  /** The newest staff remark, copied here so the desk's list can show it without loading every note. */
+  lastRemark?: { text?: string; at?: Date | null; byName?: string };
+  /** The admission test date this family is booked for (`YYYY-MM-DD`, an IST calendar date). */
+  testBooking?: { date?: string; bookedAt?: Date | null; by?: string; byName?: string };
+  /** The demo class date this family is booked for (same shape; services/admissions/calendar). */
+  demoBooking?: { date?: string; bookedAt?: Date | null; by?: string; byName?: string };
   followUpAt?: Date | null;
   lastContactedAt?: Date | null;
   lastContactChannel?: string;
@@ -320,8 +332,26 @@ const leadSchema = new Schema<ILead>(
         at: { type: Date, required: true },
         by: { type: Schema.Types.ObjectId, ref: 'User' },
         byName: String,
+        kind: { type: String, enum: NOTE_KINDS },
       },
     ],
+    lastRemark: {
+      text: { type: String, maxlength: 300 },
+      at: { type: Date },
+      byName: { type: String, maxlength: 80 },
+    },
+    testBooking: {
+      date: { type: String, maxlength: 10 },
+      bookedAt: { type: Date },
+      by: { type: String, enum: TEST_BOOKED_BY },
+      byName: { type: String, maxlength: 80 },
+    },
+    demoBooking: {
+      date: { type: String, maxlength: 10 },
+      bookedAt: { type: Date },
+      by: { type: String, enum: TEST_BOOKED_BY },
+      byName: { type: String, maxlength: 80 },
+    },
     followUpAt: { type: Date, default: null, index: true },
     lastContactedAt: { type: Date, default: null },
     lastContactChannel: { type: String, default: '' },

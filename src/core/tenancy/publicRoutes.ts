@@ -325,7 +325,8 @@ export const PUBLIC_ROUTE_ALLOWLIST: PublicRouteEntry[] = [
     classification: 'public-global',
     tenantData: true,
     reason: 'public:admissions-application',
-    justification: "The family's own application. Authorised by the 192-bit personal link token, stored only as its hash.",
+    justification:
+      "The family's own application, and the demo-class dates they can pick on it (dates only). Authorised by the 192-bit personal link token, stored only as its hash.",
   },
   {
     method: 'POST',
@@ -360,6 +361,16 @@ export const PUBLIC_ROUTE_ALLOWLIST: PublicRouteEntry[] = [
     justification:
       'Fee-page lookup by registration ID. Returns the student name, class and status only — no phone, date of ' +
       'birth or address. Rate limited so IDs cannot be walked.',
+  },
+  {
+    method: 'GET',
+    path: '/api/admissions/test-dates',
+    classification: 'public-global',
+    tenantData: true,
+    reason: 'public:admissions-test-dates',
+    justification:
+      'The admission test dates a family can pick on the enquiry form, computed from the weekly calendar an admin ' +
+      'sets. Dates, the test name and time only — never bookings or family data. Cached for a minute.',
   },
 
   // ── Diagnostics ──────────────────────────────────────────────────────────
