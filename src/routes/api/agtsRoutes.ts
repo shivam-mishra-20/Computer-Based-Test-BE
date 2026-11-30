@@ -29,7 +29,7 @@
 
 import { Router, type Request, type Response } from 'express';
 import { authMiddleware } from '../../middlewares/authMiddleware';
-import { requireStaffPermission } from '../../middlewares/requirePermission';
+import { requireStaffPermission, staffHolds } from '../../middlewares/requirePermission';
 import { TenantContextMissing } from '../../core/tenancy';
 import { agtsAttemptLimiter, agtsRegisterLimiter, publicFormLimiter } from '../../middlewares/rateLimiter';
 import {
@@ -57,8 +57,11 @@ import {
 } from '../../services/agts/agtsValidation';
 import {
   LeadNotFound,
+  RemarkError,
   addLeadNote,
   assertAttemptOfLead,
+  deleteLeadRemark,
+  editLeadRemark,
   getLead,
   listLeads,
   logLeadContact,
@@ -84,6 +87,7 @@ function fail(res: Response, err: unknown, fallback: string) {
     return res.status(err.status).json({ message: err.message, code: err.code, ...(err.errors ? { errors: err.errors } : {}) });
   }
   if (err instanceof LeadNotFound) return res.status(404).json({ message: err.message, code: err.code });
+  if (err instanceof RemarkError) return res.status(err.status).json({ message: err.message, code: err.code });
   const e = err as { status?: number; code?: string; message?: string };
   if (e?.status === 404) return res.status(404).json({ message: e.message || 'Not found', code: e.code || 'NOT_FOUND' });
   if (err instanceof TenantContextMissing) {
@@ -232,6 +236,27 @@ router.post('/admin/leads/:leadId/notes', ...staff, async (req, res) => {
     res.status(201).json(await addLeadNote(req.params.leadId, parseNote(req.body?.text), actorOf(req)));
   } catch (err) {
     fail(res, err, 'Failed to add the note');
+  }
+});
+
+// A remark can be edited by its author, and deleted by its author or by staff
+// who may delete families (`enquiries.delete`). System notes are read-only.
+const noteIdOf = (req: Request) => String(req.params.noteId || '').slice(0, 24);
+
+router.patch('/admin/leads/:leadId/notes/:noteId', ...staff, async (req, res) => {
+  try {
+    res.json(await editLeadRemark(req.params.leadId, noteIdOf(req), parseNote(req.body?.text), actorOf(req)));
+  } catch (err) {
+    fail(res, err, 'Failed to edit the remark');
+  }
+});
+
+router.delete('/admin/leads/:leadId/notes/:noteId', ...staff, async (req, res) => {
+  try {
+    const moderator = await staffHolds(req, 'enquiries.delete');
+    res.json(await deleteLeadRemark(req.params.leadId, noteIdOf(req), actorOf(req), { moderator }));
+  } catch (err) {
+    fail(res, err, 'Failed to delete the remark');
   }
 });
 

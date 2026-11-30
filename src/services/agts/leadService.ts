@@ -393,6 +393,75 @@ export async function addLeadNote(leadId: string, text: string, actor: Actor) {
   return staffLeadView(lead);
 }
 
+export class RemarkError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'RemarkError';
+  }
+}
+
+type NoteDoc = ILead['notes'][number] & { deleteOne?: () => void };
+
+/** A staff remark on this lead. System notes (no `kind`) are history and cannot be changed. */
+function findRemark(lead: ILead, noteId: string): NoteDoc {
+  const notes = lead.notes as unknown as { id(id: string): NoteDoc | null };
+  const note = Types.ObjectId.isValid(noteId) ? notes.id(noteId) : null;
+  if (!note) throw new RemarkError(404, 'NOTE_NOT_FOUND', 'That remark no longer exists.');
+  if (note.kind !== 'remark') throw new RemarkError(409, 'NOTE_NOT_EDITABLE', 'Only staff remarks can be changed; the system’s own notes are kept as they are.');
+  return note;
+}
+
+const isAuthor = (note: NoteDoc, actor: Actor) => Boolean(note.by && actor.id && String(note.by) === String(actor.id));
+
+/** The newest remaining remark is the list's "latest remark" (or none). */
+function refreshLastRemark(lead: ILead) {
+  let newest: NoteDoc | null = null;
+  for (const note of lead.notes as NoteDoc[]) {
+    if (note.kind === 'remark' && (!newest || new Date(note.at).getTime() >= new Date(newest.at).getTime())) newest = note;
+  }
+  lead.set('lastRemark', newest ? { text: newest.text.slice(0, 300), at: newest.at, byName: newest.byName } : undefined);
+}
+
+/**
+ * Edit a remark. Only its author may: someone else's words must not change
+ * while still carrying their name. The remark keeps its original time and
+ * gains `editedAt`.
+ */
+export async function editLeadRemark(leadId: string, noteId: string, text: string, actor: Actor) {
+  const lead = await findScopedLead(leadId);
+  const note = findRemark(lead, noteId);
+  if (!isAuthor(note, actor)) throw new RemarkError(403, 'NOTE_NOT_YOURS', 'You can only edit your own remarks.');
+  if (note.text !== text) {
+    note.text = text;
+    note.editedAt = new Date();
+    refreshLastRemark(lead);
+    await lead.save();
+    await logAudit(actor.id, 'agts.lead.note-edit', String(lead._id), { noteId });
+  }
+  return staffLeadView(lead);
+}
+
+/**
+ * Delete a remark: its author, or a staff member who may delete families
+ * (`moderator`, i.e. `enquiries.delete`) — so an admin can remove a remark
+ * written in error by anyone. The audit row records that it happened, not the text.
+ */
+export async function deleteLeadRemark(leadId: string, noteId: string, actor: Actor, { moderator = false }: { moderator?: boolean } = {}) {
+  const lead = await findScopedLead(leadId);
+  const note = findRemark(lead, noteId);
+  const own = isAuthor(note, actor);
+  if (!own && !moderator) throw new RemarkError(403, 'NOTE_NOT_YOURS', 'You can only delete your own remarks.');
+  (lead.notes as unknown as { pull(id: unknown): void }).pull(note._id);
+  refreshLastRemark(lead);
+  await lead.save();
+  await logAudit(actor.id, 'agts.lead.note-delete', String(lead._id), { noteId, own });
+  return staffLeadView(lead);
+}
+
 export async function setLeadFollowUp(leadId: string, followUpAt: Date | null, note: string, actor: Actor) {
   const lead = await findScopedLead(leadId);
   lead.followUpAt = followUpAt;

@@ -256,8 +256,11 @@ router.get('/admin/meta', ...staff, async (req, res) => {
       session: currentAdmissionSession(),
       seatHoldDays: seatHoldDays(),
       staff: people.map((p: any) => ({ id: String(p._id), name: p.name, role: p.role })),
-      // So the desk only offers Delete to staff the route below will accept.
+      // So the desk only offers Delete to staff the route below will accept
+      // (the same permission lets them delete anyone's remark).
       canDelete: await staffHolds(req, 'enquiries.delete'),
+      // Who is signed in, so the desk can offer Edit on their own remarks.
+      me: { id: actorOf(req).id || '', name: actorOf(req).name || '' },
       // The test and demo-class dates staff can book now, and what a message
       // needs. Each is optional: the desk works without it if it cannot be read.
       calendars: await calendarSummaries(),

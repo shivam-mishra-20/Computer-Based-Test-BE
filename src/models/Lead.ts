@@ -143,7 +143,7 @@ export interface ILead extends Document {
   attribution: { first?: Touch; last?: Touch };
   status: LeadStatus;
   statusHistory: Array<{ from?: string; to: string; at: Date; by?: Types.ObjectId; byName?: string; note?: string; automatic?: boolean }>;
-  notes: Array<{ _id?: Types.ObjectId; text: string; at: Date; by?: Types.ObjectId; byName?: string; kind?: string }>;
+  notes: Array<{ _id?: Types.ObjectId; text: string; at: Date; by?: Types.ObjectId; byName?: string; kind?: string; editedAt?: Date | null }>;
   /** The newest staff remark, copied here so the desk's list can show it without loading every note. */
   lastRemark?: { text?: string; at?: Date | null; byName?: string };
   /** The admission test date this family is booked for (`YYYY-MM-DD`, an IST calendar date). */
@@ -333,6 +333,8 @@ const leadSchema = new Schema<ILead>(
         by: { type: Schema.Types.ObjectId, ref: 'User' },
         byName: String,
         kind: { type: String, enum: NOTE_KINDS },
+        // Set when the author edits their remark (services/agts/leadService.editLeadRemark).
+        editedAt: { type: Date },
       },
     ],
     lastRemark: {
