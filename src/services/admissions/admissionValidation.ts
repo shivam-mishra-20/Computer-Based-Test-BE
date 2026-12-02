@@ -36,7 +36,7 @@ import { isCalendarKind, readCalendarDate, type CalendarKind } from './calendar'
 
 export { AgtsValidationError as AdmissionValidationError };
 
-export const ADMISSION_CLASS_LEVELS = [7, 8, 9, 10, 11, 12] as const;
+export const ADMISSION_CLASS_LEVELS = [6, 7, 8, 9, 10, 11, 12] as const;
 /** Classes that are split by stream. */
 export const STREAM_CLASS_LEVELS = [11, 12] as const;
 export const ADMISSION_BOARDS = AGTS_BOARDS;
@@ -144,7 +144,7 @@ function readBoard(value: unknown, field: string, errors: Errors, required = fal
 function readClassAndStream(src: Record<string, unknown>, errors: Errors, prefix = ''): { classLevel: number; stream: string } {
   const classLevel = Number(src.classLevel);
   if (!(ADMISSION_CLASS_LEVELS as readonly number[]).includes(classLevel)) {
-    errors[`${prefix}classLevel`] = 'Select a class between 7 and 12';
+    errors[`${prefix}classLevel`] = 'Select a class between 6 and 12';
   }
   const streamRaw = cleanText(src.stream, 20);
   const stream = ADMISSION_STREAMS.find((s) => s.toLowerCase() === streamRaw.toLowerCase()) || '';

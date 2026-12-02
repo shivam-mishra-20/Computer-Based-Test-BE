@@ -23,7 +23,7 @@ import {
   type Touch,
 } from '../../models/Lead';
 
-export const AGTS_CLASS_LEVELS = [7, 8, 9, 10, 11, 12] as const;
+export const AGTS_CLASS_LEVELS = [6, 7, 8, 9, 10, 11, 12] as const;
 export const AGTS_BOARDS = ['CBSE', 'GSEB', 'ICSE', 'State Board', 'Other'] as const;
 
 /** Bump when the wording on the registration form changes. */
@@ -148,7 +148,7 @@ export function validateRegistration(body: unknown): RegistrationInput {
 
   const classLevel = Number(src.classLevel);
   if (!AGTS_CLASS_LEVELS.includes(classLevel as (typeof AGTS_CLASS_LEVELS)[number])) {
-    errors.classLevel = 'Select a class between 7 and 12';
+    errors.classLevel = 'Select a class between 6 and 12';
   }
 
   const phoneNormalized = normalizeIndianMobile(src.phone);
