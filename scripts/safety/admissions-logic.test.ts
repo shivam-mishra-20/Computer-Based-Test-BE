@@ -46,6 +46,7 @@ import {
 import { alertText, enquirySourceLabel } from '../../src/services/admissions/admissionAlerts';
 import { parseContactPurpose, parseLeadListQuery } from '../../src/services/agts/agtsValidation';
 import { staffLeadView } from '../../src/services/agts/leadService';
+import { isLegacyFamilyIndexError, pickChildLead, sameChild, studentKeyOf } from '../../src/services/agts/childIdentity';
 import { Checks } from './e2eHarness';
 
 const t = new Checks();
@@ -94,7 +95,8 @@ const enquiry = {
   t.check('enquiry: status / orgId / owner / registrationId ignored', !('status' in tamper) && !('orgId' in tamper) && !('owner' in tamper) && !('registrationId' in tamper));
 
   t.check('enquiry: consent must be boolean true', refused(() => validateEnquiry({ ...enquiry, consent: 'true' }))?.consent !== undefined);
-  t.check('enquiry: Class 6 refused (no accounts below 7)', refused(() => validateEnquiry({ ...enquiry, classLevel: 6 }))?.classLevel !== undefined);
+  // Class 6 admissions open since commit "6th class added" (2026-12-02).
+  t.check('enquiry: Class 6 accepted, Class 5 refused', validateEnquiry({ ...enquiry, classLevel: 6 }).classLevel === 6 && refused(() => validateEnquiry({ ...enquiry, classLevel: 5 }))?.classLevel !== undefined);
   t.check('enquiry: Class 11 needs a stream', refused(() => validateEnquiry({ ...enquiry, classLevel: 11 }))?.stream !== undefined);
   t.check('enquiry: Class 11 Science accepted', validateEnquiry({ ...enquiry, classLevel: 11, stream: 'science' }).stream === 'Science');
   t.check('enquiry: landline-style number refused', refused(() => validateEnquiry({ ...enquiry, phone: '0265 123456' }))?.phone !== undefined);
@@ -324,6 +326,35 @@ const application = {
   const withDate = alertText('enquiry', { _id: 'x', student: { name: 'Diya Patel' }, admission: { classLevel: 9 }, testDate: '2026-12-06' }, enquirySourceLabel('enrollnow'));
   t.check('alert mentions the chosen test date', withDate.body.includes('Sun, 6 Dec') && !withDate.body.includes('Patel'));
   t.check('desk sources have labels', enquirySourceLabel('walk-in') === 'walk-in' && enquirySourceLabel('phone-call') === 'phone call');
+}
+
+// ── One lead per child (brothers and sisters on one number) ─────────────────
+{
+  t.check('child key ignores case, spacing and punctuation', studentKeyOf('  Aarav  SHAH. ') === 'aarav shah' && studentKeyOf('Aarav-Shah') === 'aarav shah');
+  t.check('child key ignores accents', studentKeyOf('Zoë') === studentKeyOf('Zoe'));
+  t.check('same child: surname added or left out', sameChild('Aarav', 'Aarav Shah') && sameChild('Aarav Kumar Shah', 'aarav shah'));
+  t.check('siblings are different children', !sameChild('Aarav Shah', 'Diya Shah') && !sameChild('Aarav', 'Diya'));
+  t.check('same first name, different surname: different children', !sameChild('Aarav Shah', 'Aarav Patel'));
+  t.check('an empty name never matches', !sameChild('', 'Aarav') && !sameChild('Aarav', ''));
+
+  const family = [
+    { _id: 'diya', studentKey: 'diya shah', student: { name: 'Diya Shah' } },
+    { _id: 'aarav-old', student: { name: 'Aarav' } }, // made before per-child identity: no key yet
+  ];
+  t.check('the sibling is found by name', pickChildLead(family, 'diya shah')?._id === 'diya');
+  t.check('an older lead without a key is matched by its name', pickChildLead(family, 'Aarav Shah')?._id === 'aarav-old');
+  t.check('a new child on the number matches nobody', pickChildLead(family, 'Kabir Shah') === null);
+  t.check(
+    'an exact key wins over a looser match',
+    pickChildLead([{ _id: 'a', student: { name: 'Aarav' } }, { _id: 'b', studentKey: 'aarav shah', student: { name: 'Aarav Shah' } }], 'Aarav Shah')?._id === 'b',
+  );
+
+  t.check('old one-per-phone index error is recognised', isLegacyFamilyIndexError({ code: 11000, keyPattern: { orgId: 1, phoneNormalized: 1 } }));
+  t.check(
+    '…but not the per-child index, or other errors',
+    !isLegacyFamilyIndexError({ code: 11000, keyPattern: { orgId: 1, phoneNormalized: 1, studentKey: 1 } }) && !isLegacyFamilyIndexError({ code: 121 }),
+  );
+  t.check('legacy index recognised from the message too', isLegacyFamilyIndexError({ code: 11000, message: 'E11000 duplicate key error index: orgId_1_phoneNormalized_1' }));
 }
 
 t.report();

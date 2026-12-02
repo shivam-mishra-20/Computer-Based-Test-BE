@@ -29,7 +29,17 @@ import { deleteTenantFile, putTenantFile, signedUrlForTenantPath } from '../../c
 import { seatOf, withCapacity, type SeatResource } from '../../core/subscriptions/usage';
 import { resolveStudentClassAndBatch, takenAnywhere } from '../../controllers/userController';
 import { logAudit } from '../../utils/logger';
-import { findScopedLead, staffLeadView, upsertLeadByPhone, type Actor } from '../agts/leadService';
+import {
+  LegacyFamilyIndex,
+  findChildLead,
+  findScopedLead,
+  noteOnFamilyLead,
+  saveChildLead,
+  siblingsOf,
+  staffLeadView,
+  type Actor,
+} from '../agts/leadService';
+import { isLegacyFamilyIndexError, studentKeyOf } from '../agts/childIdentity';
 import { enquirySourceLabel, notifyAdmissionsStaff } from './admissionAlerts';
 import { calendarBookingField, dateLabel, isOfferedDate, publicCalendar, type CalendarKind } from './calendar';
 import { getCalendar } from './calendarService';
@@ -113,9 +123,11 @@ const classLabel = (classLevel?: number, stream?: string) =>
 // ── Public: the enquiry every website form sends ────────────────────────────
 
 /**
- * Record a website enquiry against the family's lead. The answer never says
- * whether the number was already known — that would tell anyone who types a
- * phone number whether that family has been in touch.
+ * Record a website enquiry against THIS CHILD's lead: a brother or sister on
+ * the same number gets an enquiry of their own (leadService, one lead per
+ * child). The answer never says whether the number was already known — that
+ * would tell anyone who types a phone number whether that family has been in
+ * touch.
  */
 export async function submitEnquiry(input: EnquiryInput, now = new Date()): Promise<{ received: true }> {
   // A date the page offered may have closed while the family was typing
@@ -124,10 +136,9 @@ export async function submitEnquiry(input: EnquiryInput, now = new Date()): Prom
   if (input.testDate && !isOfferedDate(input.testDate, await getCalendar('test', now), now)) throw testDateRefused();
 
   const session = currentAdmissionSession();
-  const existing = await Lead.findOne({ ...requireTenantScope('admissions:enquiry'), phoneNormalized: input.phoneNormalized })
-    .select('status')
-    .lean();
-  const keepTarget = Boolean(existing && IN_APPLICATION.includes(existing.status as LeadStatus));
+  const existing = await findChildLead(input.phoneNormalized, input.studentName, 'admissions:enquiry');
+  // This child has already applied: their application's class and dates stay.
+  const keepTarget = Boolean(existing && IN_APPLICATION.includes(existing.status));
   const testLabel = input.testDate ? dateLabel(input.testDate) : '';
 
   const touch = input.attribution ? { ...input.attribution, capturedAt: now } : null;
@@ -167,19 +178,25 @@ export async function submitEnquiry(input: EnquiryInput, now = new Date()): Prom
     $inc: { 'enquiry.count': 1 },
     $addToSet: { channels: 'enquiry', studentNames: input.studentName },
   };
-  // A family already applying keeps its application's student, class and test
-  // date; the new enquiry (often a sibling) is written down for staff instead.
+  // A child who has already applied keeps their application's class and test
+  // date; the new enquiry is written down for staff instead.
+  const enquiryLine = `Website enquiry (${enquirySourceLabel(input.source)}) for ${input.studentName}, ${classLabel(input.classLevel, input.stream)}${input.message ? `: “${input.message}”` : ''}${testLabel ? ` — asked for the test on ${testLabel}` : ''}`;
   const notes: string[] = [];
-  if (keepTarget) {
-    notes.push(
-      `Website enquiry (${enquirySourceLabel(input.source)}) for ${input.studentName}, ${classLabel(input.classLevel, input.stream)}${input.message ? `: “${input.message}”` : ''}${testLabel ? ` — asked for the test on ${testLabel}` : ''}`,
-    );
-  } else if (testLabel) {
-    notes.push(`Test date chosen on the website: ${testLabel}`);
-  }
+  if (keepTarget) notes.push(enquiryLine);
+  else if (testLabel) notes.push(`Test date chosen on the website: ${testLabel}`);
   if (notes.length) update.$push = { notes: { $each: notes.map((text) => ({ text: text.slice(0, 2000), at: now, byName: 'System' })) } };
 
-  const { lead } = await upsertLeadByPhone(input.phoneNormalized, update);
+  let lead: ILead;
+  try {
+    ({ lead } = await saveChildLead(input.phoneNormalized, input.studentName, update, existing));
+  } catch (err) {
+    if (!(err instanceof LegacyFamilyIndex)) throw err;
+    // Not migrated yet: the brother or sister is noted on the family's lead
+    // instead of overwriting the other child.
+    const family = await noteOnFamilyLead(input.phoneNormalized, `${enquiryLine} — a brother or sister on this number`, 'enquiry', now);
+    if (!family) throw err;
+    lead = family;
+  }
   void notifyAdmissionsStaff(
     'enquiry',
     {
@@ -224,13 +241,17 @@ const existingSummary = (lead: Pick<ILead, '_id' | 'student' | 'guardian' | 'sta
 /**
  * A walk-in, a phone call or a reference, recorded by a staff member.
  *
- * A number already on the desk is answered with 409 and the family it belongs
- * to, so the staff member can open that record instead of creating a second
- * one (there is one lead per phone). With `merge`, the enquiry is added to
- * that family under the same rules as a website enquiry: the student and
- * class are updated unless the family has already applied, in which case it
- * is written down as a note. A family that had been closed is reopened —
- * they came back.
+ * One lead per CHILD: a brother or sister on a number already on the desk is
+ * a new enquiry of their own (the answer lists the other children). The SAME
+ * child already on the desk is answered with 409 and their record, so the
+ * staff member can open it instead of creating a second one. With `merge`,
+ * the enquiry is added to that child's record under the same rules as a
+ * website enquiry: class and details are updated unless the child has already
+ * applied, in which case it is written down as a note. A child who had been
+ * closed is reopened — they came back.
+ *
+ * Before the per-child migration, the database refuses a sibling's lead; the
+ * answer then says so (409 FAMILY_ONE_PER_PHONE) rather than overwriting.
  *
  * The staff member is named on the history, the remark and the booking. No
  * staff alert is sent: the person who would be told is the one typing.
@@ -252,10 +273,13 @@ export async function addStaffEnquiry(input: StaffEnquiryInput, actor: Actor, no
     ? { contact: true, version: STAFF_CONSENT_VERSION, text: STAFF_CONSENT_TEXT, grantedAt: now, channel: 'desk' }
     : null;
 
-  let lead = await Lead.findOne({ ...scope, phoneNormalized: input.phoneNormalized });
-  if (lead && !input.merge) {
-    throw new AdmissionError(409, 'LEAD_EXISTS', 'This phone number is already on the admissions desk.', undefined, { existing: existingSummary(lead) });
-  }
+  const childExists = (found: ILead) =>
+    new AdmissionError(409, 'LEAD_EXISTS', `${found.student?.name || 'This child'} is already on the admissions desk.`, undefined, {
+      existing: existingSummary(found),
+    });
+
+  let lead = await findChildLead(input.phoneNormalized, input.studentName, 'admissions:desk-enquiry');
+  if (lead && !input.merge) throw childExists(lead);
 
   if (!lead) {
     const notes: ILead['notes'] = [];
@@ -267,6 +291,7 @@ export async function addStaffEnquiry(input: StaffEnquiryInput, actor: Actor, no
       lead = await Lead.create({
         phone: input.phone,
         phoneNormalized: input.phoneNormalized,
+        studentKey: studentKeyOf(input.studentName),
         email: input.email,
         student: { name: input.studentName, school: input.school, board: input.board },
         studentNames: [input.studentName],
@@ -285,15 +310,24 @@ export async function addStaffEnquiry(input: StaffEnquiryInput, actor: Actor, no
         ...(input.remark ? { lastRemark: { text: input.remark.slice(0, 300), at: now, byName } } : {}),
       });
       await logAudit(actor.id, 'admissions.lead.create', String(lead._id), { source: input.source });
-      return { created: true, lead: staffLeadView(lead) };
+      return { created: true, lead: staffLeadView(lead), siblings: await siblingsOf(lead) };
     } catch (err: any) {
-      // Someone saved the same number a moment ago.
-      if (err?.code !== 11000) throw err;
-      lead = await Lead.findOne({ ...scope, phoneNormalized: input.phoneNormalized });
-      if (!lead) throw err;
-      if (!input.merge) {
-        throw new AdmissionError(409, 'LEAD_EXISTS', 'This phone number is already on the admissions desk.', undefined, { existing: existingSummary(lead) });
+      if (isLegacyFamilyIndexError(err)) {
+        // Not migrated yet: refuse rather than overwrite the other child.
+        const family = await Lead.findOne({ ...scope, phoneNormalized: input.phoneNormalized });
+        throw new AdmissionError(
+          409,
+          'FAMILY_ONE_PER_PHONE',
+          'This number already has another child on the desk, and the database still keeps one enquiry per phone number. Ask an admin to run the one-time update (npm run migrate:lead-identity:apply). Until then, add this child as a remark on that family.',
+          undefined,
+          family ? { existing: existingSummary(family) } : undefined,
+        );
       }
+      // Someone saved the same child a moment ago.
+      if (err?.code !== 11000) throw err;
+      lead = await findChildLead(input.phoneNormalized, input.studentName, 'admissions:desk-enquiry');
+      if (!lead) throw err;
+      if (!input.merge) throw childExists(lead);
     }
   }
 
@@ -342,9 +376,11 @@ export async function addStaffEnquiry(input: StaffEnquiryInput, actor: Actor, no
   if (input.followUpAt) lead.followUpAt = input.followUpAt;
   if (owner) lead.set('owner', { id: owner.id, name: owner.name });
 
+  if (!lead.studentKey) lead.studentKey = studentKeyOf(lead.student?.name || input.studentName);
+
   await lead.save();
   await logAudit(actor.id, 'admissions.lead.desk-enquiry', String(lead._id), { source: input.source, merged: true });
-  return { created: false, lead: staffLeadView(lead) };
+  return { created: false, lead: staffLeadView(lead), siblings: await siblingsOf(lead) };
 }
 
 const CALENDAR_WORDS: Record<CalendarKind, string> = { test: 'Test date', demo: 'Demo class' };

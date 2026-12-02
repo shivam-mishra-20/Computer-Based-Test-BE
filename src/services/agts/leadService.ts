@@ -1,13 +1,26 @@
 /**
- * Lead service — one prospective family per phone number per organization.
+ * Lead service — one prospective student (one child) per phone number per
+ * organization.
+ *
+ * ── Identity: one lead per child ────────────────────────────────────────────
+ * The parent's phone number plus the child's name (services/agts/childIdentity)
+ * picks the lead. Brothers and sisters on one number are separate leads; the
+ * same child enquiring again — through any channel — lands on their own lead.
+ * `findChildLead` finds that child among the family's leads; `saveChildLead`
+ * updates it or creates the child's lead.
  *
  * ── Duplicate protection ────────────────────────────────────────────────────
- * Leads are written with a single atomic upsert keyed on the normalized phone
- * number, backed by the unique `{orgId, phoneNormalized}` index. Two
- * registrations racing for a new number both upsert; the loser's E11000 is
- * retried once as an update. Where indexes are not auto-built (legacy
- * database mode, see core/tenancy/dataSource), the upsert alone still prevents
- * sequential duplicates; build the index with the index CLI before launch.
+ * A new child is written with an atomic upsert keyed on `{phoneNormalized,
+ * studentKey}`, backed by the unique `one_lead_per_child` index. Two writes
+ * racing for the same new child both upsert; the loser's E11000 is retried
+ * once as an update.
+ *
+ * ── Before the per-child migration ──────────────────────────────────────────
+ * A database that still holds the old unique index on the phone ALONE refuses
+ * a sibling's lead (E11000 on `phoneNormalized`). `saveChildLead` reports that
+ * as `LegacyFamilyIndex`, and callers write the sibling as a NOTE on the
+ * family's lead instead — the other child is never overwritten. Run
+ * `npm run migrate:lead-identity:apply` to move a database to per-child leads.
  *
  * ── Lifecycle ───────────────────────────────────────────────────────────────
  * new → contacted → qualified → agts_completed → counselling → applied →
@@ -32,6 +45,7 @@ import {
   type RegistrationInput,
 } from './agtsValidation';
 import { istNow } from '../admissions/calendar';
+import { isLegacyFamilyIndexError, pickChildLead, studentKeyOf } from './childIdentity';
 
 export class LeadNotFound extends Error {
   status = 404;
@@ -54,11 +68,110 @@ const PRE_AGTS_STATUSES: LeadStatus[] = ['new', 'contacted', 'qualified'];
 
 // ── Public writes ───────────────────────────────────────────────────────────
 
+// ── One lead per child ──────────────────────────────────────────────────────
+
+/** The database still has the old one-lead-per-phone index; see the header. */
+export class LegacyFamilyIndex extends Error {
+  constructor() {
+    super('This database still allows one lead per phone number; run `npm run migrate:lead-identity:apply`.');
+    this.name = 'LegacyFamilyIndex';
+  }
+}
+
+/** Every lead on one phone number (the family), most recently updated first. */
+export async function familyLeads(phoneNormalized: string, tag = 'agts:family') {
+  return Lead.find({ ...requireTenantScope(tag), phoneNormalized }).sort({ updatedAt: -1 }).limit(20);
+}
+
+/** This child's lead on this phone number, or null when the child is new to us. */
+export async function findChildLead(phoneNormalized: string, studentName: string, tag = 'agts:child'): Promise<ILead | null> {
+  return pickChildLead(await familyLeads(phoneNormalized, tag), studentName);
+}
+
 /**
- * Create or update the lead for a registration. Contact details and consent
- * are refreshed on every registration (the latest is the most accurate);
- * status, notes and history are never touched here. `created` is true only
- * for a family we had never heard from — the case staff are alerted about.
+ * Write a child's lead with a Mongo update document. `existing` (from
+ * findChildLead) is updated in place — and given its `studentKey` if it
+ * predates per-child identity. Otherwise the child's lead is created by an
+ * upsert on `{phoneNormalized, studentKey}`. Throws LegacyFamilyIndex when
+ * the old phone-only unique index refuses a sibling.
+ */
+export async function saveChildLead(
+  phoneNormalized: string,
+  studentName: string,
+  update: Record<string, any>,
+  existing?: ILead | null,
+): Promise<{ lead: ILead; created: boolean }> {
+  const withKey = (key: string) => ({ ...update, $set: { ...(update.$set || {}), studentKey: key } });
+
+  if (existing) {
+    const lead = await Lead.findOneAndUpdate({ _id: existing._id }, withKey(existing.studentKey || studentKeyOf(existing.student?.name) || studentKeyOf(studentName)), {
+      new: true,
+      runValidators: true,
+    });
+    if (!lead) throw new LeadNotFound();
+    return { lead, created: false };
+  }
+
+  const key = studentKeyOf(studentName);
+  const run = async () => {
+    const res: any = await Lead.findOneAndUpdate({ phoneNormalized, studentKey: key }, withKey(key), {
+      upsert: true,
+      new: true,
+      setDefaultsOnInsert: true,
+      runValidators: true,
+      includeResultMetadata: true,
+    });
+    return { lead: res.value as ILead, created: !res.lastErrorObject?.updatedExisting };
+  };
+  try {
+    return await run();
+  } catch (err: any) {
+    if (isLegacyFamilyIndexError(err)) throw new LegacyFamilyIndex();
+    if (err?.code === 11000) return run(); // lost the insert race for this child — now an update
+    throw err;
+  }
+}
+
+/**
+ * Before the per-child migration: a sibling is written as a NOTE on the
+ * family's existing lead (and the channel recorded), so the other child's
+ * details are never overwritten. Returns that lead.
+ */
+export async function noteOnFamilyLead(phoneNormalized: string, text: string, channel?: string, now = new Date()): Promise<ILead | null> {
+  console.warn('[leads] sibling recorded as a note — this database still has one lead per phone; run `npm run migrate:lead-identity:apply`.');
+  return Lead.findOneAndUpdate(
+    { phoneNormalized },
+    {
+      $push: { notes: { $each: [{ text: text.slice(0, 2000), at: now, byName: 'System' }], $slice: -500 } },
+      ...(channel ? { $addToSet: { channels: channel } } : {}),
+    },
+    { new: true },
+  );
+}
+
+/** The other children on this lead's phone number, for the desk. */
+export async function siblingsOf(lead: Pick<ILead, '_id' | 'phoneNormalized'>) {
+  const rows = await Lead.find({ ...requireTenantScope('agts:siblings'), phoneNormalized: lead.phoneNormalized, _id: { $ne: lead._id } })
+    .select('student.name admission status')
+    .sort({ createdAt: 1 })
+    .limit(10)
+    .lean();
+  return (rows as any[]).map((s) => ({
+    _id: String(s._id),
+    studentName: s.student?.name || '',
+    classLevel: s.admission?.classLevel ?? null,
+    stream: s.admission?.stream || '',
+    status: s.status,
+  }));
+}
+
+/**
+ * Create or update the lead for a registration — this child's lead; a
+ * brother or sister registering on the same number gets their own. Contact
+ * details and consent are refreshed on every registration (the latest is the
+ * most accurate); status, notes and history are never touched here.
+ * `created` is true only for a child we had never heard from — the case staff
+ * are alerted about.
  */
 export async function upsertLeadFromRegistration(
   input: RegistrationInput,
@@ -94,33 +207,21 @@ export async function upsertLeadFromRegistration(
     $addToSet: { channels: 'agts', studentNames: input.studentName },
   };
 
-  return upsertLeadByPhone(input.phoneNormalized, update);
-}
-
-/**
- * The one upsert every channel uses: keyed on the normalized phone number,
- * retried once as an update when it loses the insert race to the unique index.
- */
-export async function upsertLeadByPhone(
-  phoneNormalized: string,
-  update: Record<string, unknown>,
-): Promise<{ lead: ILead; created: boolean }> {
-  const run = async () => {
-    const res: any = await Lead.findOneAndUpdate({ phoneNormalized }, update, {
-      upsert: true,
-      new: true,
-      setDefaultsOnInsert: true,
-      runValidators: true,
-      includeResultMetadata: true,
-    });
-    return { lead: res.value as ILead, created: !res.lastErrorObject?.updatedExisting };
-  };
-
+  const existing = await findChildLead(input.phoneNormalized, input.studentName, 'agts:registration');
   try {
-    return await run();
-  } catch (err: any) {
-    if (err?.code === 11000) return run(); // lost the insert race — now an update
-    throw err;
+    return await saveChildLead(input.phoneNormalized, input.studentName, update, existing);
+  } catch (err) {
+    if (!(err instanceof LegacyFamilyIndex)) throw err;
+    // Not migrated yet: a sibling's registration is noted on the family's lead,
+    // which the attempt is linked to, instead of renaming the other child.
+    const family = await noteOnFamilyLead(
+      input.phoneNormalized,
+      `AGAT registration for ${input.studentName} (Class ${input.classLevel}) — a brother or sister on this number`,
+      'agts',
+      now,
+    );
+    if (!family) throw err;
+    return { lead: family, created: false };
   }
 }
 
@@ -192,7 +293,7 @@ export async function recordGuidanceRequest(
 // ── Admin reads ─────────────────────────────────────────────────────────────
 
 const LIST_PROJECTION =
-  'phone email student studentNames guardian status channels consent.contact consent.grantedAt agts followUpAt lastContactedAt lastContactChannel guidance.requested guidance.requestedAt guidance.preferredTime attribution.first.source attribution.first.medium attribution.first.campaign admission owner enquiry.count enquiry.lastAt enquiry.source application.submittedAt application.registrationId application.tokenIssuedAt offer.classLevel offer.stream offer.holdUntil enrolment.paidAt lastRemark testBooking.date testBooking.by demoBooking.date createdAt updatedAt';
+  'phone phoneNormalized email student studentNames guardian status channels consent.contact consent.grantedAt agts followUpAt lastContactedAt lastContactChannel guidance.requested guidance.requestedAt guidance.preferredTime attribution.first.source attribution.first.medium attribution.first.campaign admission owner enquiry.count enquiry.lastAt enquiry.source application.submittedAt application.registrationId application.tokenIssuedAt offer.classLevel offer.stream offer.holdUntil enrolment.paidAt lastRemark testBooking.date testBooking.by demoBooking.date createdAt updatedAt';
 
 /**
  * The filter every count shares: organization and channel. No channel means
@@ -292,6 +393,17 @@ export async function listLeads(query: LeadListQuery, now = new Date()) {
   const byStatus: Record<string, number> = {};
   for (const row of counts as Array<{ _id: string; n: number }>) byStatus[row._id] = row.n;
 
+  // Brothers and sisters on the same number, whatever the filters show.
+  const phones = [...new Set((items as any[]).map((l) => l.phoneNormalized).filter(Boolean))];
+  const family = phones.length
+    ? await Lead.aggregate([
+        { $match: { ...requireTenantScope('agts:siblings'), phoneNormalized: { $in: phones } } },
+        { $group: { _id: '$phoneNormalized', n: { $sum: 1 } } },
+      ])
+    : [];
+  const perPhone = new Map((family as Array<{ _id: string; n: number }>).map((r) => [r._id, r.n]));
+  for (const item of items as any[]) item.siblingCount = Math.max(0, (perPhone.get(item.phoneNormalized) || 1) - 1);
+
   return {
     items,
     total,
@@ -343,6 +455,8 @@ export async function getLead(leadId: string) {
       displayName: attemptDisplayName({ ...attempt, questions }),
       questionCount: Array.isArray(questions) ? questions.length : 0,
     })),
+    // Brothers and sisters on the same number — each their own enquiry.
+    siblings: await siblingsOf(lead),
   };
 }
 

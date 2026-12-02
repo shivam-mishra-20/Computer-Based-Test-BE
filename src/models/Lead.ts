@@ -1,7 +1,7 @@
 import mongoose, { Document, Schema, Types } from 'mongoose';
 
 // ── Lead ────────────────────────────────────────────────────────────────────
-// One prospective family, however many times it reaches us.
+// One prospective student (a child of a family), however many times they reach us.
 //
 // This is deliberately a GENERIC lead, not an "AGTS lead": the admissions
 // pipeline is AGTS → Lead → Counselling → Admission, and a second isolated lead
@@ -13,11 +13,14 @@ import mongoose, { Document, Schema, Types } from 'mongoose';
 // services/admissions.
 //
 // ── Identity ────────────────────────────────────────────────────────────────
-// A lead is keyed by the contact's normalized 10-digit phone number within an
-// organization. Repeating a test, or a sibling taking it on the same parent's
-// number, updates the one lead instead of creating another. The unique index
-// includes `orgId` (added by the tenant plugin) so two institutes can each
-// hold the same family.
+// A lead is ONE CHILD: the parent's normalized 10-digit phone number plus the
+// child (`studentKey`, from services/agts/childIdentity). Repeating a test or
+// enquiring again updates that child's lead; a brother or sister on the same
+// number is a separate lead, handled separately. (Until 2026-12-02 a lead was
+// keyed by phone alone, so a sibling overwrote the first child —
+// scripts/migrate-lead-identity.ts moves a database to the per-child index.)
+// The unique index includes `orgId` (added by the tenant plugin) so two
+// institutes can each hold the same family.
 //
 // ── What is never client-supplied ───────────────────────────────────────────
 // status, statusHistory, notes, follow-up, contact log, AGTS results, orgId —
@@ -133,6 +136,8 @@ export interface ILead extends Document {
   orgId?: string;
   phone: string;
   phoneNormalized: string;
+  /** Which child of the family on this phone (childIdentity.studentKeyOf). Absent on leads made before 2026-12-02. */
+  studentKey?: string;
   email?: string;
   student: { name: string; classLevel?: number; school?: string; board?: string };
   /** Every distinct student name registered on this number (siblings). */
@@ -290,6 +295,7 @@ const leadSchema = new Schema<ILead>(
   {
     phone: { type: String, required: true, maxlength: 20 },
     phoneNormalized: { type: String, required: true, maxlength: 10 },
+    studentKey: { type: String, maxlength: 120 },
     email: { type: String, maxlength: 120, default: '' },
     student: {
       name: { type: String, required: true, maxlength: 80 },
@@ -452,9 +458,19 @@ const leadSchema = new Schema<ILead>(
   { timestamps: true },
 );
 
-// One lead per phone number per organization. `orgId` is added by the tenant
-// plugin; listing it here keeps the key tenant-local (safety:indexes).
-leadSchema.index({ orgId: 1, phoneNormalized: 1 }, { unique: true });
+// One lead per CHILD per phone number per organization: brothers and sisters
+// on one number are separate leads. Partial, so leads made before per-child
+// identity (no `studentKey` yet) are not indexed until backfilled. The names
+// are explicit because the old index `orgId_1_phoneNormalized_1` was UNIQUE on
+// the phone alone; scripts/migrate-lead-identity.ts builds these two and then
+// drops it. `orgId` is added by the tenant plugin; listing it here keeps the
+// key tenant-local (safety:indexes).
+leadSchema.index(
+  { orgId: 1, phoneNormalized: 1, studentKey: 1 },
+  { unique: true, name: 'one_lead_per_child', partialFilterExpression: { studentKey: { $type: 'string' } } },
+);
+// Every child on one phone number: the family, for sibling lookups.
+leadSchema.index({ orgId: 1, phoneNormalized: 1 }, { name: 'family_by_phone' });
 leadSchema.index({ orgId: 1, status: 1, updatedAt: -1 });
 leadSchema.index({ orgId: 1, 'agts.lastAttemptAt': -1 });
 // The personal application link is looked up by the hash of its token.
