@@ -163,9 +163,41 @@ export function shouldStampWrites(): boolean {
   return tenantEnforcement() !== 'off';
 }
 
-/** Missing context is fatal only under enforce; under warn it is logged. */
+/**
+ * Is a tenant-scoped operation with NO context refused (thrown) rather than run?
+ *
+ *   enforce                     always refused.
+ *   warn, SaaS runtime          refused as well (Phase 2.1, F2). The SaaS
+ *                               runtime is SERVICE_REALM=platform in claim mode:
+ *                               every tenant's data shares its database, so an
+ *                               operation that forgets its organization would
+ *                               otherwise read or write ACROSS institutes. A
+ *                               legitimate system-wide operation must say so
+ *                               with a named `withoutTenantScope(reason)` or an
+ *                               explicit `runWithTenant` — never by omission.
+ *   warn, existing system       logged only, exactly as before: /api serves
+ *                               Abhigyan Gurukul, whose rows carry no orgId.
+ *   off                         never refused (documented emergency switch).
+ *
+ * Read SCOPE is unchanged by this: `warn` still means "legacy-inclusive reads
+ * for the legacy data owner" (readScopeFor). Only the missing-context case
+ * fails closed, which needs no production backfill to be safe.
+ */
 export function shouldThrowOnMissingContext(): boolean {
-  return tenantEnforcement() === 'enforce';
+  const enforcement = tenantEnforcement();
+  if (enforcement === 'enforce') return true;
+  return enforcement === 'warn' && missingContextFailsClosed();
+}
+
+/**
+ * Does this process fail closed on a missing tenant context even under `warn`?
+ * True for the SaaS runtime only: platform realm, claim mode. Pure over env so
+ * it is testable (scripts/safety/phase21-auth-tenancy.test.ts).
+ */
+export function missingContextFailsClosed(env: NodeJS.ProcessEnv = process.env): boolean {
+  const realm = (env.SERVICE_REALM || '').trim().toLowerCase() === 'platform';
+  const mode = (env.TENANT_MODE || '').trim().toLowerCase() || 'pinned';
+  return realm && mode === 'claim';
 }
 
 /**

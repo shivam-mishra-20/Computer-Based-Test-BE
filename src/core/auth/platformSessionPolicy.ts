@@ -10,15 +10,25 @@
  * then do NOT refresh, so the platform cannot simply stop issuing long tokens
  * without stranding whoever installed one.
  *
- * ── The policy ───────────────────────────────────────────────────────────────
- *   refresh asked   15-minute access token + rotating 30-day refresh token
- *                   (unchanged).
- *   not asked       a single token capped at PLATFORM_NONREFRESH_TOKEN_TTL
- *                   (default 30d) — never ten years. An old APK keeps working;
- *                   its user signs in again when it lapses.
- *   required        PLATFORM_REQUIRE_REFRESH=true refuses a login that does not
- *                   ask for refresh (426 CLIENT_UPDATE_REQUIRED). For when no
- *                   old APK remains in use. Default off.
+ * ── The policy (Phase 2.1, F1) ──────────────────────────────────────────────
+ *   refresh asked   15-minute `tenant` access token + rotating 30-day refresh
+ *                   token, both carrying the platform issuer. The ONLY session
+ *                   the SaaS runtime issues by default.
+ *   not asked       refused: 426 CLIENT_UPDATE_REQUIRED. Both current SaaS
+ *                   clients (client-platform-web, client-platform-app since
+ *                   3841dc4) ask for refresh. BREAKING for organization APKs
+ *                   built 2026-09-21..2026-10-14, which must be updated.
+ *   transition      PLATFORM_REQUIRE_REFRESH=false (explicit) restores the old
+ *                   allowance for those APKs: a single token capped at
+ *                   PLATFORM_NONREFRESH_TOKEN_TTL (default 30d) — but now a
+ *                   `tenant` token with the platform issuer, never audience-less.
+ *
+ * ── Verification (platformSessionRefusal) ──────────────────────────────────
+ * The SaaS runtime refuses an audience-less session token (the pre-2.1 shape)
+ * with 401 SESSION_REISSUE_REQUIRED, a token whose issuer is not the platform's,
+ * and a token with no expiry. Only in transition mode is an audience-less token
+ * still honoured, and then only if PLATFORM_LEGACY_TOKEN_NOT_BEFORE does not
+ * end it. /api (Abhigyan Gurukul) never calls any of this.
  *
  * ── Tokens already issued ────────────────────────────────────────────────────
  * Ten-year platform tokens issued before this change remain valid — revoking
@@ -34,6 +44,16 @@
  * Pure (environment and claims in, decisions out):
  * scripts/safety/ops-hardening.test.ts.
  */
+
+/**
+ * Token issuers. Stamped only by the SaaS runtime (`tenant`) and the platform
+ * console (`console`); /api tokens stay issuer-less, byte-compatible with the
+ * installed Abhigyan apps.
+ */
+export const TOKEN_ISSUERS = {
+  tenant: 'central-be/platform',
+  console: 'central-be/console',
+} as const;
 
 export const DEFAULT_PLATFORM_NONREFRESH_TTL = '30d';
 const MAX_PLATFORM_NONREFRESH_SECONDS = 90 * 24 * 3600;
@@ -72,14 +92,59 @@ export function platformNonRefreshTtl(
   return DEFAULT_PLATFORM_NONREFRESH_TTL;
 }
 
+/**
+ * Must a SaaS sign-in ask for a refreshable session?
+ *
+ * Phase 2.1 (F1): yes, unless the operator EXPLICITLY sets
+ * PLATFORM_REQUIRE_REFRESH=false (transition mode for old organization APKs).
+ * Unset, empty or any other value means required — fail closed. Before 2.1 the
+ * default was the opposite, which is what issued 30-day audience-less tokens.
+ */
 export function platformRequiresRefresh(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return (
     String(env.PLATFORM_REQUIRE_REFRESH || '')
       .trim()
-      .toLowerCase() === 'true'
+      .toLowerCase() !== 'false'
   );
+}
+
+export const TOKEN_NOT_VALID_HERE = {
+  status: 401,
+  code: 'TOKEN_INVALID',
+  message: 'Your session is not valid here. Please sign in again.',
+} as const;
+
+export type SessionRefusal = { status: number; code: string; message: string };
+
+/**
+ * Should the SaaS runtime refuse this VERIFIED (signature + expiry checked)
+ * session token presented as an institute user's credential?
+ *
+ *   no expiry                    refused — a session must end.
+ *   foreign issuer               refused — not minted by the SaaS runtime.
+ *   no audience (pre-2.1 shape)  refused with SESSION_REISSUE_REQUIRED; in
+ *                                transition mode (PLATFORM_REQUIRE_REFRESH=false)
+ *                                honoured unless PLATFORM_LEGACY_TOKEN_NOT_BEFORE
+ *                                ends it.
+ *   audience `tenant`            accepted.
+ * Any other audience is the caller's existing 403 TOKEN_AUDIENCE_MISMATCH.
+ *
+ * Pure: environment and claims in, decision out
+ * (scripts/safety/phase21-auth-tenancy.test.ts).
+ */
+export function platformSessionRefusal(
+  claims: { aud?: string; iss?: string; iat?: number; exp?: number },
+  env: NodeJS.ProcessEnv = process.env,
+): SessionRefusal | null {
+  if (!Number.isFinite(Number(claims.exp))) return TOKEN_NOT_VALID_HERE;
+  if (claims.iss !== undefined && claims.iss !== TOKEN_ISSUERS.tenant) return TOKEN_NOT_VALID_HERE;
+  if (!claims.aud || claims.aud === 'legacy') {
+    if (platformRequiresRefresh(env)) return SESSION_REISSUE_REQUIRED;
+    return refusesLongLivedToken(claims, legacyTokenNotBefore(env)) ? SESSION_REISSUE_REQUIRED : null;
+  }
+  return null;
 }
 
 /** The moment before which long-lived platform tokens are no longer honoured, or null. */

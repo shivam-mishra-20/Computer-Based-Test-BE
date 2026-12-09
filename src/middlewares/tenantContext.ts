@@ -21,7 +21,7 @@
  */
 
 import { NextFunction, Request, Response } from 'express';
-import jwt from 'jsonwebtoken';
+import { verifyJwt } from '../core/auth/tokens';
 import { runWithTenant, withoutTenantScope, type TenantContext } from '../core/tenancy/context';
 import { findPublicRoute } from '../core/tenancy/publicRoutes';
 import { isExplicitlyPinned, pinnedOrgId, tenantEnforcement, tenantMode } from '../core/tenancy/config';
@@ -43,7 +43,7 @@ function peekClaims(req: Request): TokenClaims | null {
     // caller to name another organization, which is precisely the attack this
     // whole layer exists to prevent. authMiddleware verifies again later for
     // its own purposes; verifying twice is cheap next to being wrong once.
-    return jwt.verify(token, process.env.JWT_SECRET as string) as TokenClaims;
+    return verifyJwt<TokenClaims>(token, process.env.JWT_SECRET as string);
   } catch {
     return null;
   }

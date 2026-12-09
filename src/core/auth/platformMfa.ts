@@ -128,7 +128,7 @@ export function verifyMfaStepToken(
   raw: string,
   aud: StepAudience,
 ): { id: string; tokenVersion: number } {
-  const decoded = jwt.verify(String(raw || ''), secret()) as {
+  const decoded = jwt.verify(String(raw || ''), secret(), { algorithms: ['HS256'] }) as {
     id?: string;
     tokenVersion?: number;
     aud?: string;

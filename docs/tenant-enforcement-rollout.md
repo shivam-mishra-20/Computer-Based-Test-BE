@@ -4,6 +4,13 @@ Last reviewed 2026-10-17. Audience: whoever operates central-be and approves
 production changes. Status: **prepared, not applied.** Production still runs
 `warn`.
 
+> **Update 2026-12-08 (Phase 2.1, F2).** On the platform runtime a query with no
+> organization and no named bypass is now refused under `warn` too — the
+> "logged and allowed" cell below no longer applies there. What `enforce` still
+> adds is strict read scope (rows with no `orgId` hidden), so the backfill and
+> scan steps below remain prerequisites for `enforce`. See
+> [phase-2.1-auth-and-tenant-enforcement.md](phase-2.1-auth-and-tenant-enforcement.md).
+
 ## What changes
 
 `TENANT_ENFORCEMENT` decides how the tenancy plugin treats the platform runtime

@@ -289,12 +289,14 @@ check(
     pair.expiresIn === 900,
 );
 process.env.SERVICE_REALM = '';
+// Phase 2.1 (F1) inverted this default: refusing non-refresh logins is now the
+// default, and only an explicit PLATFORM_REQUIRE_REFRESH=false allows them.
 check(
-  'refusing non-refresh logins is opt-in (PLATFORM_REQUIRE_REFRESH)',
-  !platformRequiresRefresh({} as NodeJS.ProcessEnv) &&
-    platformRequiresRefresh({
-      PLATFORM_REQUIRE_REFRESH: 'true',
-    } as NodeJS.ProcessEnv),
+  'refusing non-refresh logins is the default; only PLATFORM_REQUIRE_REFRESH=false allows them',
+  platformRequiresRefresh({} as NodeJS.ProcessEnv) &&
+    platformRequiresRefresh({ PLATFORM_REQUIRE_REFRESH: 'true' } as NodeJS.ProcessEnv) &&
+    platformRequiresRefresh({ PLATFORM_REQUIRE_REFRESH: 'yes' } as NodeJS.ProcessEnv) &&
+    !platformRequiresRefresh({ PLATFORM_REQUIRE_REFRESH: 'false' } as NodeJS.ProcessEnv),
 );
 const cutoff = Date.parse('2026-11-01T00:00:00Z');
 const old10y = {
@@ -336,15 +338,18 @@ check(
     PLATFORM_LEGACY_TOKEN_NOT_BEFORE: 'soon',
   } as NodeJS.ProcessEnv) === null,
 );
-check(
-  'the cutoff is applied in both auth middlewares, platform realm only',
-  (
-    readFileSync(
-      join(__dirname, '../../src/middlewares/authMiddleware.ts'),
-      'utf8',
-    ).match(/serviceRealm\(\) === 'platform' && refusesLongLivedToken/g) ?? []
-  ).length === 2,
-);
+// Phase 2.1 (F1): the cutoff now lives inside platformSessionRefusal, which
+// both auth middlewares call — on the platform realm only.
+{
+  const src = readFileSync(join(__dirname, '../../src/middlewares/authMiddleware.ts'), 'utf8');
+  check(
+    'the session policy (cutoff included) is applied in both auth middlewares, platform realm only',
+    (src.match(/platformSessionRefusal\(decoded/g) ?? []).length === 2 &&
+      /if \(serviceRealm\(\) === 'platform'\) \{\s*const refusal = platformSessionRefusal\(decoded/.test(src) &&
+      /serviceRealm\(\) === 'platform' && platformSessionRefusal\(decoded/.test(src) &&
+      !/refusesLongLivedToken/.test(src),
+  );
+}
 
 console.log('\nTwo-factor sign-in for platform staff (TOTP)');
 // RFC 6238 Appendix B, SHA-1 seed "12345678901234567890", 8 digits.

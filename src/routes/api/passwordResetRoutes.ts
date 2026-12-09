@@ -4,6 +4,9 @@ import { withoutTenantScope } from '../../core/tenancy';
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import { passwordResetLimiter } from '../../middlewares/rateLimiter';
+import { verifyJwt } from '../../core/auth/tokens';
+import { platformSessionRefusal } from '../../core/auth/platformSessionPolicy';
+import { serviceRealm } from '../../core/realm/realm';
 
 const router = Router();
 
@@ -116,10 +119,13 @@ router.post('/welcome-tutorial/complete', async (req: Request, res: Response) =>
     // Only a session credential of the account itself (not a platform or a
     // refresh token), and only a harmless flag on that one account — looked up
     // by the signed id, so it works with or without an organization claim.
-    const jwt = require('jsonwebtoken');
     const token = authHeader.replace('Bearer ', '');
-    const decoded = jwt.verify(token, process.env.JWT_SECRET) as { id: string; aud?: string };
+    const decoded = verifyJwt(token, process.env.JWT_SECRET) as { id: string; aud?: string; iss?: string; iat?: number; exp?: number };
     if (decoded.aud && decoded.aud !== 'tenant' && decoded.aud !== 'legacy') {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    // The same SaaS session policy as every authenticated route (Phase 2.1, F1).
+    if (serviceRealm() === 'platform' && platformSessionRefusal(decoded)) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
     

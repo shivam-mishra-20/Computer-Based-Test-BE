@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
-import { legacyTokenNotBefore, refusesLongLivedToken, SESSION_REISSUE_REQUIRED } from '../core/auth/platformSessionPolicy';
+import { platformSessionRefusal } from '../core/auth/platformSessionPolicy';
+import { verifyJwt } from '../core/auth/tokens';
 import { serviceRealm } from '../core/realm/realm';
 import {
   getTenantContext,
@@ -328,7 +328,7 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as AuthPayload;
+    const decoded = verifyJwt<AuthPayload>(token, process.env.JWT_SECRET as string);
 
     // ── Audience, checked before anything else ────────────────────────────
     // A platform-staff token must never authenticate a tenant request. It
@@ -351,13 +351,15 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
       });
     }
 
-    // A ten-year platform token issued before PLATFORM_LEGACY_TOKEN_NOT_BEFORE
-    // is no longer honoured (core/auth/platformSessionPolicy). Unset: no change.
-    if (serviceRealm() === 'platform' && refusesLongLivedToken(decoded as { aud?: string; iat?: number; exp?: number }, legacyTokenNotBefore())) {
-      return res.status(SESSION_REISSUE_REQUIRED.status).json({
-        message: SESSION_REISSUE_REQUIRED.message,
-        code: SESSION_REISSUE_REQUIRED.code,
-      });
+    // ── SaaS session policy (Phase 2.1, F1) ──────────────────────────────
+    // On the SaaS runtime an institute user's credential must be a `tenant`
+    // session token with an expiry and, when stamped, the platform issuer. An
+    // audience-less token (the pre-2.1 30-day or ten-year shape) is refused
+    // with SESSION_REISSUE_REQUIRED, which every SaaS client treats as "sign in
+    // again". /api (Abhigyan Gurukul) never runs this — its tokens are unchanged.
+    if (serviceRealm() === 'platform') {
+      const refusal = platformSessionRefusal(decoded as { aud?: string; iss?: string; iat?: number; exp?: number });
+      if (refusal) return res.status(refusal.status).json({ message: refusal.message, code: refusal.code });
     }
 
     // Fetch user from DB to get profile and latest role/assignment metadata.
@@ -480,9 +482,10 @@ export const optionalAuthMiddleware = async (
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as AuthPayload;
-    // An ended long-lived platform session is treated as no session at all.
-    if (serviceRealm() === 'platform' && refusesLongLivedToken(decoded as { aud?: string; iat?: number; exp?: number }, legacyTokenNotBefore())) {
+    const decoded = verifyJwt<AuthPayload>(token, process.env.JWT_SECRET as string);
+    // A session the SaaS runtime would refuse is treated as no session at all
+    // (Phase 2.1, F1): the request continues anonymously.
+    if (serviceRealm() === 'platform' && platformSessionRefusal(decoded as { aud?: string; iss?: string; iat?: number; exp?: number })) {
       return next();
     }
     const User = require('../models/User').default;

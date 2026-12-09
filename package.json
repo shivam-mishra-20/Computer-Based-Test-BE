@@ -109,6 +109,8 @@
     "safety:schedule-upload": "ts-node --transpile-only scripts/safety/schedule-upload-tenancy.test.ts",
     "safety:schedule-extraction": "ts-node --transpile-only scripts/safety/schedule-extraction.test.ts",
     "safety:schedule-batch": "ts-node --transpile-only scripts/safety/schedule-batch-identity.test.ts",
+    "safety:phase21": "ts-node --transpile-only scripts/safety/phase21-auth-tenancy.test.ts",
+    "safety:ops-hardening": "ts-node --transpile-only scripts/safety/ops-hardening.test.ts",
     "schedule:fixture": "ts-node --transpile-only scripts/safety/fixtures/make-schedule-fixture.ts",
     "schedule:probe": "ts-node --transpile-only scripts/safety/schedule-extract-probe.ts",
     "migrate:lead-identity:dry": "ts-node --transpile-only scripts/migrate-lead-identity.ts",

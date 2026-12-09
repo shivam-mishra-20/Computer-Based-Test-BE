@@ -6,9 +6,8 @@ import { uploadToFirebase } from '../services/firebaseService';
 import { normalizeClassValue, toClassLabel } from '../config/studentBatchConfig';
 import { getStudentBatchConfigFromDatabase, matchBatchName } from '../services/batchConfigService';
 import { putPublicTenantAsset } from '../core/storage/storageService';
-import { signSessionToken, signSessionPair } from '../core/auth/tokens';
+import { grantSession, sessionRefusalFor, wantsRefreshSession } from '../core/auth/sessionGrant';
 import { serviceRealm } from '../core/realm/realm';
-import { CLIENT_UPDATE_REQUIRED, platformRequiresRefresh } from '../core/auth/platformSessionPolicy';
 import { currentOrgId, runWithTenant } from '../core/tenancy/context';
 import { logAudit } from '../utils/logger';
 import {
@@ -205,6 +204,11 @@ export const register = async (req: Request, res: Response) => {
 
 async function registerWithin(req: Request, res: Response, orgId: string | null) {
   try {
+    // Phase 2.1 (F1): decided BEFORE the account exists, so a client the SaaS
+    // runtime will not issue a session to is not left with an account it was
+    // never told about.
+    const refusal = sessionRefusalFor(req.body);
+    if (refusal) return res.status(refusal.status).json({ message: refusal.message, code: refusal.code });
     const result = await registerPublicly({
       orgId,
       declaredApplication: req.header('X-App-Id') ?? null,
@@ -245,25 +249,20 @@ async function registerWithin(req: Request, res: Response, orgId: string | null)
       role: result.role,
     };
     // A client that can refresh asks for a refreshable session, exactly as at
-    // login: a 15-minute access token and a refresh token. One that does not
-    // ask gets a single token (capped on the platform — see
-    // core/auth/platformSessionPolicy).
-    if (req.body?.session === 'refresh') {
-      const pair = signSessionPair({
-        id: result.userId,
-        role: result.role,
-        orgId: result.orgId,
-        tokenVersion: 0,
-      });
-      return res
-        .status(201)
-        .json({ status: 'approved', ...pair, user: registeredUser });
-    }
+    // login. One that does not gets the legacy single token on /api; on the
+    // SaaS runtime it was refused above (core/auth/sessionGrant).
     // A brand-new account: tokenVersion 0, so the token is revocable from day one.
-    const token = signSessionToken({ id: result.userId, role: result.role, orgId: result.orgId, tokenVersion: 0 });
+    const grant = grantSession(
+      { id: result.userId, role: result.role, orgId: result.orgId, tokenVersion: 0 },
+      { wantsRefresh: wantsRefreshSession(req.body) },
+    );
+    if (grant.kind === 'refused') return res.status(grant.status).json({ message: grant.message, code: grant.code });
+    if (grant.kind === 'pair') {
+      return res.status(201).json({ status: 'approved', ...grant.session, user: registeredUser });
+    }
     return res.status(201).json({
       status: 'approved',
-      token,
+      token: grant.token,
       user: registeredUser,
     });
   } catch (err) {
@@ -357,22 +356,20 @@ export const login = async (req: Request, res: Response) => {
     // Revocable (`tv`), and refreshable when the client can refresh. A client
     // that does not ask gets the legacy shape — see core/auth/tokens.
     const tokenVersion = Number((user as any).tokenVersion ?? 0) || 0;
-    // Once no non-refreshing organization app remains in use, the platform can
-    // refuse them outright (PLATFORM_REQUIRE_REFRESH). Default: allowed, capped.
-    if (req.body?.session !== 'refresh' && serviceRealm() === 'platform' && platformRequiresRefresh()) {
-      return res
-        .status(CLIENT_UPDATE_REQUIRED.status)
-        .json({ message: CLIENT_UPDATE_REQUIRED.message, code: CLIENT_UPDATE_REQUIRED.code });
+    // One decision for every sign-in (core/auth/sessionGrant). On the SaaS
+    // runtime a client that does not ask for a refreshable session is refused
+    // (426), unless the operator explicitly allowed it (Phase 2.1, F1); /api is
+    // unchanged.
+    const grant = grantSession(
+      { id: String(user._id), role: user.role, orgId: (user as { orgId?: string | null }).orgId, tokenVersion },
+      { wantsRefresh: wantsRefreshSession(req.body) },
+    );
+    if (grant.kind === 'refused') {
+      return res.status(grant.status).json({ message: grant.message, code: grant.code });
     }
-    if (req.body?.session === 'refresh') {
-      const pair = signSessionPair({
-        id: String(user._id),
-        role: user.role,
-        orgId: (user as any).orgId,
-        tokenVersion,
-      });
+    if (grant.kind === 'pair') {
       return res.json({
-        ...pair,
+        ...grant.session,
         user: {
           _id: user._id,
           id: user._id,
@@ -388,15 +385,9 @@ export const login = async (req: Request, res: Response) => {
         },
       });
     }
-    const token = signSessionToken({
-      id: String(user._id),
-      role: user.role,
-      orgId: (user as any).orgId,
-      tokenVersion,
-    });
     console.log(`Login debug: mongodb-local auth succeeded for ${lcEmail}`);
     return res.json({
-      token,
+      token: grant.token,
       user: {
         _id: user._id,
         id: user._id,
@@ -508,13 +499,17 @@ export const changePassword = async (req: Request, res: Response) => {
     user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
     await user.save();
 
-    const token = signSessionToken({
-      id: String(user._id),
-      role: user.role,
-      orgId: (user as any).orgId,
-      tokenVersion: user.tokenVersion,
-    });
-    res.json({ message: 'Password changed successfully', token });
+    // The bumped tokenVersion has just ended every session, this one's refresh
+    // token included. On the SaaS runtime the caller gets a fresh refreshable
+    // pair (Phase 2.1, F1) — `token` keeps its name, `refreshToken` and
+    // `expiresIn` are added. /api keeps returning the single legacy token.
+    const grant = grantSession(
+      { id: String(user._id), role: user.role, orgId: (user as { orgId?: string | null }).orgId, tokenVersion: Number(user.tokenVersion) || 0 },
+      { wantsRefresh: serviceRealm() === 'platform' },
+    );
+    if (grant.kind === 'refused') return res.status(grant.status).json({ message: grant.message, code: grant.code });
+    if (grant.kind === 'pair') return res.json({ message: 'Password changed successfully', ...grant.session });
+    res.json({ message: 'Password changed successfully', token: grant.token });
   } catch (err) {
     console.error('Change password error:', err);
     res.status(500).json({ message: 'Server error while changing password' });

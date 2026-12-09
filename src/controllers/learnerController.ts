@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import User, { Board, LearnerOnboardingStep } from '../models/User';
-import { signSessionToken } from '../core/auth/tokens';
+import { grantSession, sessionRefusalFor, wantsRefreshSession } from '../core/auth/sessionGrant';
 
 /**
  * Public Learner (PUBLIC_LEARNER) account lifecycle.
@@ -62,8 +62,6 @@ const VALID_BOARDS: Board[] = ['CBSE', 'ICSE', 'GSEB', 'IB', 'IGCSE', 'Other'];
 const VALID_CLASS_LEVELS = ['6', '7', '8', '9', '10', '11', '12'];
 const MAX_SUBJECTS = 12;
 
-const signToken = (user: { _id: unknown; role?: string; orgId?: string | null }) =>
-  signSessionToken({ id: String(user._id), role: user.role, orgId: user.orgId ?? null, tokenVersion: Number((user as { tokenVersion?: number }).tokenVersion ?? 0) || 0 });
 
 /**
  * Public-safe learner payload. Deliberately omits institute fields (batch,
@@ -114,6 +112,9 @@ export const learnerRegister = async (req: Request, res: Response) => {
   const trimmedName = typeof name === 'string' ? name.trim() : '';
 
   try {
+    // Phase 2.1 (F1): decided before the account exists (core/auth/sessionGrant).
+    const refusal = sessionRefusalFor(req.body);
+    if (refusal) return res.status(refusal.status).json({ message: refusal.message, code: refusal.code });
     if (!trimmedName || !lcEmail || !password) {
       return res.status(400).json({ message: 'Name, email and password are required.' });
     }
@@ -212,8 +213,14 @@ export const learnerRegister = async (req: Request, res: Response) => {
     });
     await user.save();
 
+    const grant = grantSession(
+      { id: String(user._id), role: user.role, orgId: (user as { orgId?: string | null }).orgId ?? null, tokenVersion: Number((user as { tokenVersion?: number }).tokenVersion ?? 0) || 0 },
+      { wantsRefresh: wantsRefreshSession(req.body) },
+    );
+    if (grant.kind === 'refused') return res.status(grant.status).json({ message: grant.message, code: grant.code });
+    if (grant.kind === 'pair') return res.status(201).json({ ...grant.session, user: serializeLearner(user) });
     return res.status(201).json({
-      token: signToken(user),
+      token: grant.token,
       user: serializeLearner(user),
     });
   } catch (err) {

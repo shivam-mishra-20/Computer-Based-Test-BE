@@ -373,6 +373,37 @@ export const PUBLIC_ROUTE_ALLOWLIST: PublicRouteEntry[] = [
       'sets. Dates, the test name and time only — never bookings or family data. Cached for a minute.',
   },
 
+  // ── Public learning library (Phase 2.1, F2) ──────────────────────────────
+  // Guests and public learners browse with no institute. These reads used to
+  // run on "no context means unfiltered", which the SaaS runtime now refuses
+  // (shouldThrowOnMissingContext). They are given the context they need, by
+  // name. With an organization on the request (X-Org-Id, Host, or a signed-in
+  // institute user) none of this applies: the request stays scoped to it.
+  ...(['/api/public/home', '/api/public/subjects', '/api/public/subject-content', '/api/public/search'] as const).map(
+    (path): PublicRouteEntry => ({
+      method: 'GET',
+      path,
+      classification: 'public-global',
+      reason: 'public:discovery',
+      justification:
+        'The public learning library. Every handler applies applyPublicVisibilityFloor first, so a guest ' +
+        'reaches only StudyResources with status "published" AND isPublic: true — content an institute ' +
+        'chose to publish to the platform-wide library. No other collection is read.',
+    }),
+  ),
+  ...(['/api/public/tests', '/api/public/tests/filters', '/api/public/tests/:id', '/api/public/series', '/api/public/series/:id'] as const).map(
+    (path): PublicRouteEntry => ({
+      method: 'GET',
+      path,
+      classification: 'public-global',
+      reason: 'public:discovery',
+      justification:
+        'Public assessments. Every handler applies applyPublishedFloor first, so a guest reaches only ' +
+        'PublicTests and PublicTestSeries with status "published". Starting or submitting an attempt ' +
+        'requires a signed-in account and is not covered here.',
+    }),
+  ),
+
   // ── Diagnostics ──────────────────────────────────────────────────────────
   {
     method: 'GET',

@@ -23,7 +23,41 @@
 
 import jwt from 'jsonwebtoken';
 import { serviceRealm } from '../realm/realm';
-import { platformNonRefreshTtl } from './platformSessionPolicy';
+import { TOKEN_ISSUERS, platformNonRefreshTtl } from './platformSessionPolicy';
+
+/**
+ * The only signature algorithm this backend issues or accepts (Phase 2.1, F1).
+ * Every token is HS256 (jsonwebtoken's default for a string secret); pinning
+ * it on verification closes algorithm-substitution attacks and makes the
+ * accepted set explicit instead of inferred from the key type.
+ */
+export const JWT_ALGORITHMS: jwt.Algorithm[] = ['HS256'];
+
+/** Verify a token's signature and expiry with the pinned algorithm. */
+export function verifyJwt<T = Record<string, unknown>>(raw: string, key: string = secret()): T {
+  return jwt.verify(raw, key, { algorithms: JWT_ALGORITHMS }) as unknown as T;
+}
+
+/**
+ * The issuer stamped on a token, or nothing.
+ *
+ * Only the SaaS runtime stamps one: `/api` (Abhigyan Gurukul) keeps its tokens
+ * byte-identical to what the installed apps already hold. Verification checks an
+ * issuer when one is present; a token minted before Phase 2.1 has none and is
+ * still bounded by its audience, its signing key (derived per realm) and its
+ * expiry, so it is not refused for lacking one.
+ */
+function issuerFor(kind: 'tenant' | 'console'): { iss?: string } {
+  if (kind === 'console') return { iss: TOKEN_ISSUERS.console };
+  return serviceRealm() === 'platform' ? { iss: TOKEN_ISSUERS.tenant } : {};
+}
+
+/** A token's issuer, when present, must be the one expected here. */
+function assertIssuer(decoded: { iss?: unknown }, expected: string): void {
+  if (decoded.iss !== undefined && decoded.iss !== expected) {
+    throw new TokenAudienceMismatch(`issuer ${expected}`, `issuer ${String(decoded.iss)}`);
+  }
+}
 
 export type TokenAudience = 'tenant' | 'platform' | 'legacy';
 
@@ -84,11 +118,11 @@ function secret(): string {
 }
 
 export function signTenantToken(claims: Omit<TenantTokenClaims, 'aud'>): string {
-  return jwt.sign({ ...claims, aud: 'tenant' }, secret(), { expiresIn: TOKEN_TTL.tenant });
+  return jwt.sign({ ...claims, aud: 'tenant', ...issuerFor('tenant') }, secret(), { expiresIn: TOKEN_TTL.tenant });
 }
 
 export function signPlatformToken(claims: Omit<PlatformTokenClaims, 'aud'>): string {
-  return jwt.sign({ ...claims, aud: 'platform' }, secret(), { expiresIn: TOKEN_TTL.platform });
+  return jwt.sign({ ...claims, aud: 'platform', ...issuerFor('console') }, secret(), { expiresIn: TOKEN_TTL.platform });
 }
 
 /** The legacy shape: no audience claim, long expiry — byte-compatible. */
@@ -97,7 +131,7 @@ export function signLegacyToken(claims: { id: string; role?: string }): string {
 }
 
 export function signRefreshToken(claims: { id: string; orgId?: string; tokenVersion?: number }): string {
-  return jwt.sign({ ...claims, aud: 'refresh' }, secret(), { expiresIn: TOKEN_TTL.refresh });
+  return jwt.sign({ ...claims, aud: 'refresh', ...issuerFor('tenant') }, secret(), { expiresIn: TOKEN_TTL.refresh });
 }
 
 export class TokenAudienceMismatch extends Error {
@@ -119,16 +153,18 @@ export function verifyToken<T extends { aud?: string }>(
   raw: string,
   expected: TokenAudience,
 ): T {
-  const decoded = jwt.verify(raw, secret()) as T;
+  const decoded = verifyJwt<T & { iss?: string }>(raw);
   const actual = (decoded.aud ?? 'legacy') as TokenAudience;
 
   if (actual !== expected) throw new TokenAudienceMismatch(expected, actual);
+  if (expected === 'platform') assertIssuer(decoded, TOKEN_ISSUERS.console);
+  if (expected === 'tenant' && serviceRealm() === 'platform') assertIssuer(decoded, TOKEN_ISSUERS.tenant);
   return decoded;
 }
 
 /** Verify without asserting an audience — for middleware that branches on it. */
 export function verifyAny<T extends { aud?: string }>(raw: string): T & { aud: TokenAudience } {
-  const decoded = jwt.verify(raw, secret()) as T;
+  const decoded = verifyJwt<T>(raw);
   return { ...decoded, aud: (decoded.aud ?? 'legacy') as TokenAudience };
 }
 
@@ -168,12 +204,17 @@ export function signSessionToken(claims: {
   if (typeof claims.tokenVersion === 'number') payload.tv = claims.tokenVersion;
   // On the organization platform a non-refreshable token never lasts ten
   // years (core/auth/platformSessionPolicy); /api keeps its historical shape.
-  const ttl =
-    serviceRealm() === 'platform'
-      ? platformNonRefreshTtl()
-      : claims.role === 'admin'
-        ? TOKEN_TTL.legacyAdmin
-        : TOKEN_TTL.legacy;
+  //
+  // Phase 2.1 (F1): on the platform it is also never audience-less. It is a
+  // `tenant` token with the platform issuer, so the SaaS runtime can refuse
+  // every audience-less session outright. It is only issued at all when the
+  // operator has explicitly allowed non-refreshing clients
+  // (PLATFORM_REQUIRE_REFRESH=false — see core/auth/sessionGrant).
+  if (serviceRealm() === 'platform') {
+    Object.assign(payload, { aud: 'tenant' }, issuerFor('tenant'));
+    return jwt.sign(payload, secret(), { expiresIn: platformNonRefreshTtl() as jwt.SignOptions['expiresIn'] });
+  }
+  const ttl = claims.role === 'admin' ? TOKEN_TTL.legacyAdmin : TOKEN_TTL.legacy;
   return jwt.sign(payload, secret(), { expiresIn: ttl as jwt.SignOptions['expiresIn'] });
 }
 
@@ -198,10 +239,10 @@ export function signSessionPair(claims: {
   orgId?: string | null;
   tokenVersion: number;
 }): SessionPair {
-  const access: Record<string, unknown> = { id: claims.id, tv: claims.tokenVersion, aud: 'tenant' };
+  const access: Record<string, unknown> = { id: claims.id, tv: claims.tokenVersion, aud: 'tenant', ...issuerFor('tenant') };
   if (claims.role) access.role = claims.role;
   if (claims.orgId) access.orgId = String(claims.orgId);
-  const refresh: Record<string, unknown> = { id: claims.id, tv: claims.tokenVersion, aud: 'refresh' };
+  const refresh: Record<string, unknown> = { id: claims.id, tv: claims.tokenVersion, aud: 'refresh', ...issuerFor('tenant') };
   if (claims.orgId) refresh.orgId = String(claims.orgId);
   return {
     token: jwt.sign(access, secret(), { expiresIn: TOKEN_TTL.tenant }),
@@ -212,8 +253,9 @@ export function signSessionPair(claims: {
 
 /** Verify a refresh token. Throws on anything that is not one. */
 export function verifyRefreshToken(raw: string): { id: string; tv?: number; orgId?: string } {
-  const decoded = jwt.verify(raw, secret()) as { id?: string; tv?: number; orgId?: string; aud?: string };
+  const decoded = verifyJwt<{ id?: string; tv?: number; orgId?: string; aud?: string; iss?: string }>(raw);
   if (decoded.aud !== 'refresh' || !decoded.id) throw new TokenAudienceMismatch('refresh', String(decoded.aud ?? 'legacy'));
+  if (serviceRealm() === 'platform') assertIssuer(decoded, TOKEN_ISSUERS.tenant);
   return { id: decoded.id, tv: decoded.tv, orgId: decoded.orgId };
 }
 
@@ -247,6 +289,7 @@ export function signPlatformSession(claims: {
   const refresh: Record<string, unknown> = {
     id: claims.id,
     aud: 'platform-refresh',
+    ...issuerFor('console'),
   };
   if (typeof claims.tokenVersion === 'number')
     refresh.tokenVersion = claims.tokenVersion;
@@ -264,16 +307,18 @@ export function verifyPlatformRefreshToken(raw: string): {
   id: string;
   tokenVersion?: number;
 } {
-  const decoded = jwt.verify(raw, secret()) as {
+  const decoded = verifyJwt<{
     id?: string;
     tokenVersion?: number;
     aud?: string;
-  };
+    iss?: string;
+  }>(raw);
   if (decoded.aud !== 'platform-refresh' || !decoded.id) {
     throw new TokenAudienceMismatch(
       'platform-refresh',
       String(decoded.aud ?? 'legacy'),
     );
   }
+  assertIssuer(decoded, TOKEN_ISSUERS.console);
   return { id: decoded.id, tokenVersion: decoded.tokenVersion };
 }

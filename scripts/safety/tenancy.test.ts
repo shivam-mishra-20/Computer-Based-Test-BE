@@ -494,7 +494,11 @@ async function main() {
       // the registration-ID lookup for the fee page.
       // 40 since 2026-11-30: GET /api/admissions/test-dates — the Sunday
       // admission-test dates the enquiry form offers (dates only, no bookings).
-      PUBLIC_ROUTE_ALLOWLIST.length === 40,
+      // 49 since 2026-12-08 (Phase 2.1, F2): the nine public-library GET
+      // routes (/api/public/home|subjects|subject-content|search, tests…,
+      // series…). The SaaS runtime now refuses a query with no tenant context,
+      // so these platform-wide, published-only reads are given one by name.
+      PUBLIC_ROUTE_ALLOWLIST.length === 49,
       `got ${PUBLIC_ROUTE_ALLOWLIST.length} — if intentional, update the test`,
     );
     check(
